@@ -127,13 +127,27 @@ jobs:
             exit 1
           fi
 
+      # The version floors in crypto/Cargo.toml must build and pass. Resolved
+      # in a standalone copy, because the rest of the workspace does not
+      # resolve at its minimal versions.
+      - name: Test - minimal direct dependency versions (nightly resolver)
+        run: |
+          rustup toolchain install nightly --profile minimal --target wasm32-unknown-unknown
+          dir="$RUNNER_TEMP/crypto-minver"
+          cp -r crypto "$dir"
+          printf '\n[workspace]\n\n[profile.dev.package."*"]\nopt-level = 3\n' >> "$dir/Cargo.toml"
+          cd "$dir"
+          cargo +nightly generate-lockfile -Z direct-minimal-versions
+          cargo +nightly test --features slh-dsa,getrandom,serde
+          cargo +nightly build --target wasm32-unknown-unknown
+
       # freenet-crypto has its own release cadence. If freenet-stdlib depended
       # on it, every change here would change the code hash of every contract
       # and delegate built on stdlib. Optional and dev dependencies count.
       - name: freenet-stdlib does not depend on freenet-crypto
         run: |
           set -o pipefail
-          tree="$(cargo tree -p freenet-stdlib -p freenet-macros --all-features -e normal,build,dev --prefix none)"
+          tree="$(cargo tree -p freenet-stdlib -p freenet-macros --all-features --target all -e normal,build,dev --prefix none)"
           if echo "$tree" | grep -E '^freenet-crypto '; then
             echo "freenet-stdlib or freenet-macros depends on freenet-crypto" >&2
             exit 1

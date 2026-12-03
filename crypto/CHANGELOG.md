@@ -15,4 +15,5 @@ First release.
   verifier-supplied required set, `HYBRID_DEFAULT` and `contains_post_quantum`.
 - Hybrid KEM with deterministic and (feature `getrandom`) random
   encapsulation, and keygen from a seed.
-- Output bytes are pinned by `tests/kat.rs`.
+- `tests/kat.rs` records the output for fixed inputs, so a change to any
+  output byte fails it.

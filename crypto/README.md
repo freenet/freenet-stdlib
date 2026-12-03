@@ -58,9 +58,12 @@ from `main`, after the release PR has merged:
 2. Get the PR reviewed and merged with CI green. The known-answer tests in
    `crypto/tests/kat.rs` must pass unchanged unless the changelog says the
    output changes.
-3. From an up-to-date `main` whose HEAD is the merge commit:
+3. From an up-to-date `main` whose HEAD is the merge commit, after
+   confirming CI is green on that commit (`gh run list --branch main
+   --commit <sha>`):
 
    ```bash
+   cargo login   # once, with a crates.io token that can publish the crate
    cargo test -p freenet-crypto --features slh-dsa,getrandom,serde
    cargo publish -p freenet-crypto --dry-run
    cargo publish -p freenet-crypto

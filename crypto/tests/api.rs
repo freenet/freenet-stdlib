@@ -116,6 +116,9 @@ fn tagged_rejects_reserved_and_wrong_kind() {
         ));
     }
     assert!(KemCiphertext::from_bytes(&entry(0x01f0, b"x")).is_ok());
+    // The range edges are accepted.
+    assert!(Signature::from_bytes(&entry(0x00ff, b"x")).is_ok());
+    assert!(KemCiphertext::from_bytes(&entry(0x01ff, b"x")).is_ok());
 }
 
 #[test]
@@ -132,6 +135,21 @@ fn non_canonical_ed25519_key_is_rejected() {
         VerifyingKey::from_bytes(&entry(0x0001, &y)),
         Err(Error::InvalidKey(AlgId::ED25519))
     );
+    // The identity has x = 0, so setting the sign bit is a non-canonical
+    // encoding of it. Rejected on its own and inside a set.
+    let mut neg_zero = [0u8; 32];
+    neg_zero[0] = 1;
+    neg_zero[31] = 0x80;
+    assert_eq!(
+        VerifyingKey::new(AlgId::ED25519, neg_zero.to_vec()),
+        Err(Error::InvalidKey(AlgId::ED25519))
+    );
+    let ml = keys(18, &[AlgId::ML_DSA_65]).verifying_keys().to_bytes();
+    assert_eq!(
+        VerifyingKeySet::from_bytes(&[entry(0x0001, &neg_zero), ml.clone()].concat()),
+        Err(Error::InvalidKey(AlgId::ED25519))
+    );
+    assert!(VerifyingKeySet::from_bytes(&[entry(0x0001, &ED_KEY), ml].concat()).is_ok());
     // The canonical encoding of the same point is accepted.
     let mut one = [0u8; 32];
     one[0] = 1;

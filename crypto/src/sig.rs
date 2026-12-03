@@ -15,6 +15,22 @@
 //! ML-DSA and SLH-DSA are used in pure mode with an empty FIPS context string;
 //! the domain above does that job.
 //!
+//! # Signing-key derivation
+//!
+//! [`SigningKeySet::from_seed`] derives each algorithm's key from one 32-byte
+//! master seed. Persisted seeds depend on this, so it is fixed:
+//!
+//! 1. `okm` is the first 48 bytes of BLAKE3 extended output in `derive_key`
+//!    mode, with context string `freenet-crypto v1 2026-12 signing-key seed`
+//!    and key material = `alg as u16 BE || seed` (34 bytes).
+//! 2. Ed25519: `okm[0..32]` is the RFC 8032 secret key.
+//! 3. ML-DSA-65 and ML-DSA-87: `okm[0..32]` is the seed `ξ` passed to
+//!    `ML-DSA.KeyGen_internal` (FIPS 204).
+//! 4. SLH-DSA-SHA2-128s: `SK.seed = okm[0..16]`, `SK.prf = okm[16..32]`,
+//!    `PK.seed = okm[32..48]`, passed to `slh_keygen_internal` (FIPS 205).
+//!
+//! The remaining bytes of `okm` are unused for Ed25519 and ML-DSA.
+//!
 //! # Verification policy
 //!
 //! [`VerifyingKeySet::verify`] takes the required algorithms from the caller
@@ -344,8 +360,13 @@ impl VerifyingKeySet {
 
     /// Like [`verify`](Self::verify), but also rejects any signature in
     /// `sigs` whose algorithm is not in `required`, known or not. Use it where
-    /// the encoded set is stored or hashed, so a signed payload has exactly
-    /// one accepted encoding.
+    /// the encoded set is stored or hashed.
+    ///
+    /// This makes the accepted encoding unique against third parties only:
+    /// nobody without the signing keys can strip, add or alter an entry. The
+    /// signer can still produce other valid signatures for the same payload
+    /// (ML-DSA and SLH-DSA both allow randomized signing), so a stored set is
+    /// not a unique function of the payload.
     pub fn verify_exact(
         &self,
         required: &[AlgId],

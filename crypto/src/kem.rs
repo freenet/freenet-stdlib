@@ -2,8 +2,6 @@
 //!
 //! # Construction
 //!
-//! Key pair, derived deterministically from a 32-byte seed:
-//!
 //! Labels (ASCII, fixed forever):
 //!
 //! | Suite | `KEYGEN_CONTEXT` | `COMBINER_LABEL` |
@@ -11,20 +9,26 @@
 //! | `0x0101` X25519+ML-KEM-768 | `freenet-crypto v1 2026-12 x25519-mlkem768 keypair` | `freenet-crypto v1 x25519-mlkem768 combiner` |
 //! | `0x0102` X25519+ML-KEM-1024 | `freenet-crypto v1 2026-12 x25519-mlkem1024 keypair` | `freenet-crypto v1 x25519-mlkem1024 combiner` |
 //!
-//! ```text
-//! okm[0..96]  = BLAKE3-XOF(derive_key(KEYGEN_CONTEXT[suite], seed))
-//! x25519_sk   = okm[0..32]                       (clamped by x25519-dalek)
-//! mlkem_seed  = okm[32..96]                      (FIPS 203 d || z)
-//! public body = x25519_pk(32) || mlkem_ek
-//! ```
+//! The key pair is derived deterministically from a 32-byte seed:
+//!
+//! 1. `okm` is the first 96 bytes of BLAKE3 extended output in `derive_key`
+//!    mode, with context string `KEYGEN_CONTEXT[suite]` and key material =
+//!    the 32-byte seed. (In the `blake3` crate:
+//!    `Hasher::new_derive_key(context).update(seed).finalize_xof()`; its first
+//!    32 bytes equal `blake3::derive_key(context, seed)`.)
+//! 2. `x25519_sk = okm[0..32]`, clamped as in RFC 7748;
+//!    `x25519_pk = X25519(x25519_sk, 9)`.
+//! 3. `d = okm[32..64]`, `z = okm[64..96]`, and
+//!    `(mlkem_ek, mlkem_dk) = ML-KEM.KeyGen_internal(d, z)` (FIPS 203).
+//! 4. The public body is `x25519_pk(32) || mlkem_ek`.
 //!
 //! Encapsulation takes 64 bytes of `coins`: `coins[0..32]` is the X25519
 //! ephemeral secret (clamped by x25519-dalek) and `coins[32..64]` is the
 //! FIPS 203 message `m` passed to `ML-KEM.Encaps_internal`.
 //! `ss_mlkem` and `mlkem_ct` are that function's outputs, and `ss_x25519` is
-//! the RFC 7748 X25519 output. `tests/kat.rs` recomputes this whole
-//! construction from the specification below, using NIST ACVP and RFC 7748
-//! vectors.
+//! the RFC 7748 X25519 output. `tests/kat.rs` checks encapsulation and the
+//! combiner below against NIST ACVP and RFC 7748 vectors, and recomputes key
+//! generation from the steps above.
 //!
 //! ```text
 //! ciphertext body = x25519_eph_pk(32) || mlkem_ct
@@ -207,14 +211,13 @@ pub fn encapsulate(
     let (ct_m, ss_m) = match &pk.ek {
         Ek::K768(ek) => {
             let (c, k) = ek.encapsulate_deterministic(&m);
-            (c.to_vec(), k)
+            (c.to_vec(), Zeroizing::new(k))
         }
         Ek::K1024(ek) => {
             let (c, k) = ek.encapsulate_deterministic(&m);
-            (c.to_vec(), k)
+            (c.to_vec(), Zeroizing::new(k))
         }
     };
-    let ss_m = Zeroizing::new(ss_m);
     let key = combine(
         s.combiner_label,
         ss_m.as_slice(),

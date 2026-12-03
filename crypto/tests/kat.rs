@@ -268,6 +268,110 @@ fn hybrid_encapsulation_matches_external_vectors_and_spec() {
     }
 }
 
+/// Recomputes KEM key generation from the steps written in the `kem` module
+/// docs, using only the primitives (BLAKE3, X25519, ML-KEM.KeyGen_internal,
+/// which `acvp_ml_kem_keygen` checks against NIST).
+#[test]
+fn kem_keygen_matches_written_spec() {
+    use x25519_dalek::{PublicKey, StaticSecret};
+    for (alg, context) in [
+        (
+            AlgId::X25519_ML_KEM_768,
+            "freenet-crypto v1 2026-12 x25519-mlkem768 keypair",
+        ),
+        (
+            AlgId::X25519_ML_KEM_1024,
+            "freenet-crypto v1 2026-12 x25519-mlkem1024 keypair",
+        ),
+    ] {
+        let seed = [0x5a; 32];
+        let mut okm = [0u8; 96];
+        blake3::Hasher::new_derive_key(context)
+            .update(&seed)
+            .finalize_xof()
+            .fill(&mut okm);
+        assert_eq!(okm[..32], blake3::derive_key(context, &seed));
+        let x_pk = PublicKey::from(&StaticSecret::from(
+            <[u8; 32]>::try_from(&okm[..32]).unwrap(),
+        ));
+        let mut dz = ml_kem::Seed::default();
+        dz.copy_from_slice(&okm[32..96]);
+        let ek = match alg {
+            AlgId::X25519_ML_KEM_768 => ml_kem::ml_kem_768::DecapsulationKey::from_seed(dz)
+                .encapsulation_key()
+                .to_bytes()
+                .to_vec(),
+            _ => ml_kem::ml_kem_1024::DecapsulationKey::from_seed(dz)
+                .encapsulation_key()
+                .to_bytes()
+                .to_vec(),
+        };
+        let expected = [&x_pk.to_bytes()[..], &ek].concat();
+        let sk = KemSecretKey::from_seed(alg, &seed).unwrap();
+        assert_eq!(sk.public_key().body(), &expected[..], "{alg}");
+    }
+}
+
+/// Recomputes signing-key derivation from the steps written in the `sig`
+/// module docs.
+#[test]
+fn signing_key_derivation_matches_written_spec() {
+    use ml_dsa::signature::Keypair;
+    let seed = [0x5a; 32];
+    let okm = |alg: AlgId| {
+        let mut out = [0u8; 48];
+        blake3::Hasher::new_derive_key("freenet-crypto v1 2026-12 signing-key seed")
+            .update(&alg.0.to_be_bytes())
+            .update(&seed)
+            .finalize_xof()
+            .fill(&mut out);
+        out
+    };
+    let ed = okm(AlgId::ED25519);
+    let ed_pk = ed25519_dalek::SigningKey::from_bytes(&ed[..32].try_into().unwrap())
+        .verifying_key()
+        .to_bytes()
+        .to_vec();
+    let m65 = okm(AlgId::ML_DSA_65);
+    let m65_pk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(
+        &ml_dsa::Seed::try_from(&m65[..32]).unwrap(),
+    )
+    .verifying_key()
+    .encode()
+    .to_vec();
+    let m87 = okm(AlgId::ML_DSA_87);
+    let m87_pk = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(
+        &ml_dsa::Seed::try_from(&m87[..32]).unwrap(),
+    )
+    .verifying_key()
+    .encode()
+    .to_vec();
+    let vk = SigningKeySet::from_seed(&seed, &[AlgId::ED25519, AlgId::ML_DSA_65, AlgId::ML_DSA_87])
+        .unwrap()
+        .verifying_keys();
+    assert_eq!(vk.get(AlgId::ED25519).unwrap().body(), &ed_pk[..]);
+    assert_eq!(vk.get(AlgId::ML_DSA_65).unwrap().body(), &m65_pk[..]);
+    assert_eq!(vk.get(AlgId::ML_DSA_87).unwrap().body(), &m87_pk[..]);
+
+    #[cfg(feature = "slh-dsa")]
+    {
+        let s = okm(AlgId::SLH_DSA_SHA2_128S);
+        let sk = slh_dsa::SigningKey::<slh_dsa::Sha2_128s>::slh_keygen_internal(
+            &s[..16],
+            &s[16..32],
+            &s[32..48],
+        );
+        let pk: &slh_dsa::VerifyingKey<_> = sk.as_ref();
+        let vk = SigningKeySet::from_seed(&seed, &[AlgId::SLH_DSA_SHA2_128S])
+            .unwrap()
+            .verifying_keys();
+        assert_eq!(
+            vk.get(AlgId::SLH_DSA_SHA2_128S).unwrap().body(),
+            &pk.to_bytes()[..]
+        );
+    }
+}
+
 /// Pins the whole KEM construction (keygen KDF, body layout, combiner) for
 /// both suites, in the tagged form.
 #[test]
