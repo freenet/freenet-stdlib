@@ -25,7 +25,7 @@
 
 use core::fmt;
 
-/// A 16-bit algorithm identifier. See the [module docs](self) for the registry.
+/// A 16-bit algorithm identifier. See the [`alg` module docs](crate::alg) for the registry.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AlgId(pub u16);
 

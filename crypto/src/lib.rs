@@ -35,17 +35,17 @@
 
 extern crate alloc;
 
-mod alg;
-mod kem;
-mod sig;
-mod tagged;
+pub mod alg;
+pub mod kem;
+pub mod sig;
+pub mod tagged;
 
 pub use alg::{AlgId, Kind};
+#[cfg(feature = "getrandom")]
+pub use kem::encapsulate_random;
 pub use kem::{
     encapsulate, KemSecretKey, SharedKey, ENCAPS_COINS_LEN, SUITE_BYTE_X25519_MLKEM1024,
 };
-#[cfg(feature = "getrandom")]
-pub use kem::encapsulate_random;
 pub use sig::{key_set_id, signed_message, SignatureSet, SigningKeySet, VerifyingKeySet};
 pub use tagged::{
     KemCiphertext, KemPublicKey, Signature, Tagged, VerifyingKey, HEADER_LEN, MAX_SET_ENTRIES,

@@ -37,7 +37,10 @@ fn tagged_round_trip_and_header_layout() {
 #[test]
 fn tagged_rejects_truncation_and_trailing_bytes() {
     assert_eq!(VerifyingKey::from_bytes(&[]), Err(Error::Truncated));
-    assert_eq!(VerifyingKey::from_bytes(&[0, 1, 0, 0, 0]), Err(Error::Truncated));
+    assert_eq!(
+        VerifyingKey::from_bytes(&[0, 1, 0, 0, 0]),
+        Err(Error::Truncated)
+    );
     let mut e = entry(0x0001, &[7; 32]);
     e.pop();
     assert_eq!(VerifyingKey::from_bytes(&e), Err(Error::Truncated));
@@ -263,10 +266,7 @@ fn verify_rejects_wrong_domain_payload_and_framing_shifts() {
         assert_eq!(vk.verify(&[alg], b"a", b"bc", &sigs), bad);
     }
     assert_eq!(sk.sign(b"", b"c"), Err(Error::EmptyDomain));
-    assert_eq!(
-        vk.verify(&ALL, b"", b"c", &sigs),
-        Err(Error::EmptyDomain)
-    );
+    assert_eq!(vk.verify(&ALL, b"", b"c", &sigs), Err(Error::EmptyDomain));
 }
 
 #[test]
@@ -305,8 +305,8 @@ fn verify_rejects_small_order_ed25519_key() {
         .unwrap();
     let mut sig = [0u8; 64];
     sig[0] = 1;
-    let sigs = SignatureSet::new(vec![Signature::new(AlgId::ED25519, sig.to_vec()).unwrap()])
-        .unwrap();
+    let sigs =
+        SignatureSet::new(vec![Signature::new(AlgId::ED25519, sig.to_vec()).unwrap()]).unwrap();
     assert!(vk.verify(&[AlgId::ED25519], DOMAIN, b"", &sigs).is_err());
 }
 
@@ -463,7 +463,10 @@ fn kem_rejects_bad_public_keys() {
         );
     }
     let unknown = KemPublicKey::new(AlgId(0x01f0), vec![0; 10]).unwrap();
-    assert_eq!(unknown.validate(), Err(Error::UnsupportedAlg(AlgId(0x01f0))));
+    assert_eq!(
+        unknown.validate(),
+        Err(Error::UnsupportedAlg(AlgId(0x01f0)))
+    );
 }
 
 #[test]
@@ -511,7 +514,10 @@ fn suite_byte_encoding_is_1024_only() {
     ));
     let (ct, _) = encapsulate(sk.public_key(), &coins(6), b"").unwrap();
     let raw_ct = ct.to_suite_byte_encoding().unwrap();
-    assert_eq!(KemCiphertext::from_suite_byte_encoding(&raw_ct).unwrap(), ct);
+    assert_eq!(
+        KemCiphertext::from_suite_byte_encoding(&raw_ct).unwrap(),
+        ct
+    );
 
     let s768 = KemSecretKey::from_seed(AlgId::X25519_ML_KEM_768, &[6; 32]).unwrap();
     assert_eq!(

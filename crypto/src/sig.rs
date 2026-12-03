@@ -35,7 +35,7 @@ const SIGNING_SEED_CONTEXT: &str = "freenet-crypto v1 2026-12 signing-key seed";
 const KEY_SET_ID_CONTEXT: &str = "freenet-crypto v1 2026-12 key-set-id";
 
 enum SigningKey {
-    Ed25519(ed25519_dalek::SigningKey),
+    Ed25519(Box<ed25519_dalek::SigningKey>),
     MlDsa65(Box<ml_dsa::SigningKey<ml_dsa::MlDsa65>>),
     MlDsa87(Box<ml_dsa::SigningKey<ml_dsa::MlDsa87>>),
     #[cfg(feature = "slh-dsa")]
@@ -58,13 +58,15 @@ impl SigningKey {
         let mut k32 = Zeroizing::new([0u8; 32]);
         k32.copy_from_slice(&k[..32]);
         Ok(match alg {
-            AlgId::ED25519 => SigningKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(&k32)),
-            AlgId::ML_DSA_65 => SigningKey::MlDsa65(Box::new(ml_dsa::SigningKey::from_seed(
-                &(*k32).into(),
-            ))),
-            AlgId::ML_DSA_87 => SigningKey::MlDsa87(Box::new(ml_dsa::SigningKey::from_seed(
-                &(*k32).into(),
-            ))),
+            AlgId::ED25519 => {
+                SigningKey::Ed25519(Box::new(ed25519_dalek::SigningKey::from_bytes(&k32)))
+            }
+            AlgId::ML_DSA_65 => {
+                SigningKey::MlDsa65(Box::new(ml_dsa::SigningKey::from_seed(&(*k32).into())))
+            }
+            AlgId::ML_DSA_87 => {
+                SigningKey::MlDsa87(Box::new(ml_dsa::SigningKey::from_seed(&(*k32).into())))
+            }
             #[cfg(feature = "slh-dsa")]
             AlgId::SLH_DSA_SHA2_128S => SigningKey::SlhDsa128s(Box::new(
                 slh_dsa::SigningKey::slh_keygen_internal(&k[..16], &k[16..32], &k[32..48]),
@@ -127,7 +129,7 @@ impl SigningKey {
     }
 }
 
-/// The bytes each algorithm signs. See the [module docs](self).
+/// The bytes each algorithm signs. See the [`sig` module docs](crate::sig).
 pub fn signed_message(domain: &[u8], alg: AlgId, payload: &[u8]) -> Result<Vec<u8>, Error> {
     if domain.is_empty() {
         return Err(Error::EmptyDomain);
@@ -174,7 +176,8 @@ fn verify_ml_dsa<P: ml_dsa::MlDsaParams>(
     let enc = ml_dsa::EncodedVerifyingKey::<P>::try_from(key.body())
         .map_err(|_| Error::InvalidKey(alg))?;
     let pk = ml_dsa::VerifyingKey::<P>::decode(&enc);
-    let s = ml_dsa::Signature::<P>::try_from(sig.body()).map_err(|_| Error::InvalidSignature(alg))?;
+    let s =
+        ml_dsa::Signature::<P>::try_from(sig.body()).map_err(|_| Error::InvalidSignature(alg))?;
     if pk.verify_with_context(msg, b"", &s) {
         Ok(())
     } else {

@@ -13,7 +13,7 @@ categories = ["cryptography", "no-std"]
 # Every dependency has `default-features = false`. Nothing here may reach
 # `getrandom` or `rand` unless the caller enables this crate's `getrandom`
 # feature: the node's WASM runtime cannot instantiate a module that imports
-# them (see README.md).
+# them (see the crate docs in src/lib.rs).
 [dependencies]
 blake3 = { version = "1.5", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["zeroize"] }

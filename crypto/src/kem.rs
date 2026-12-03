@@ -312,12 +312,12 @@ impl KemSecretKey {
         body.extend_from_slice(XPublic::from(&x25519).as_bytes());
         let dk = match alg {
             AlgId::X25519_ML_KEM_768 => {
-                let dk = ml_kem::ml_kem_768::DecapsulationKey::from_seed((*mseed).clone());
+                let dk = ml_kem::ml_kem_768::DecapsulationKey::from_seed(*mseed);
                 body.extend_from_slice(dk.encapsulation_key().to_bytes().as_slice());
                 Dk::K768(Box::new(dk))
             }
             _ => {
-                let dk = ml_kem::ml_kem_1024::DecapsulationKey::from_seed((*mseed).clone());
+                let dk = ml_kem::ml_kem_1024::DecapsulationKey::from_seed(*mseed);
                 body.extend_from_slice(dk.encapsulation_key().to_bytes().as_slice());
                 Dk::K1024(Box::new(dk))
             }

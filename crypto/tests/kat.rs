@@ -47,7 +47,12 @@ fn acvp_ml_kem_keygen() {
                 .to_vec(),
             p => panic!("{p}"),
         };
-        assert_eq!(sha3(&ek), c["ek_sha3"].as_str().unwrap(), "tc {}", c["tcId"]);
+        assert_eq!(
+            sha3(&ek),
+            c["ek_sha3"].as_str().unwrap(),
+            "tc {}",
+            c["tcId"]
+        );
     }
 }
 
@@ -61,8 +66,8 @@ fn acvp_ml_kem_encapsulation() {
         let m = ml_kem::B32::try_from(&hx(&c["m"])[..]).unwrap();
         let (ct, k) = match c["param"].as_str().unwrap() {
             "ML-KEM-768" => {
-                let ek = ml_kem::ml_kem_768::EncapsulationKey::new(&ek[..].try_into().unwrap())
-                    .unwrap();
+                let ek =
+                    ml_kem::ml_kem_768::EncapsulationKey::new(&ek[..].try_into().unwrap()).unwrap();
                 let (ct, k) = ek.encapsulate_deterministic(&m);
                 (ct.to_vec(), k.to_vec())
             }
@@ -100,7 +105,12 @@ fn acvp_ml_dsa_keygen() {
             "ML-DSA-87" => mldsa_pk::<ml_dsa::MlDsa87>(&seed),
             p => panic!("{p}"),
         };
-        assert_eq!(sha3(&pk), c["pk_sha3"].as_str().unwrap(), "tc {}", c["tcId"]);
+        assert_eq!(
+            sha3(&pk),
+            c["pk_sha3"].as_str().unwrap(),
+            "tc {}",
+            c["tcId"]
+        );
     }
 }
 
@@ -134,7 +144,11 @@ fn acvp_ml_dsa_sigver() {
             seen.1 += 1
         }
     }
-    assert_eq!(seen, (2, 2), "one passing and one failing vector per parameter set");
+    assert_eq!(
+        seen,
+        (2, 2),
+        "one passing and one failing vector per parameter set"
+    );
 }
 
 #[cfg(feature = "slh-dsa")]
@@ -198,7 +212,10 @@ fn river_kem_1024_known_answer_is_unchanged() {
     assert_eq!(*sk.decapsulate(&ct, b"kat").unwrap(), *k);
     // And the tagged form of the same values.
     assert_eq!(&sk.public_key().to_bytes()[6..], &pk[1..]);
-    assert_eq!(&sk.public_key().to_bytes()[..6], &[0x01, 0x02, 0, 0, 0x06, 0x40]);
+    assert_eq!(
+        &sk.public_key().to_bytes()[..6],
+        &[0x01, 0x02, 0, 0, 0x06, 0x40]
+    );
 }
 
 #[test]
