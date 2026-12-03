@@ -60,8 +60,6 @@ proptest! {
             let _ = pk.validate();
             let _ = encapsulate(&pk, &[7; 64], b"");
         }
-        let _ = KemPublicKey::from_suite_byte_encoding(&bytes);
-        let _ = KemCiphertext::from_suite_byte_encoding(&bytes);
         let _ = Tagged::decode_prefix(Kind::Signature, &bytes);
     }
 }

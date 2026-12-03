@@ -43,9 +43,7 @@ pub mod tagged;
 pub use alg::{AlgId, Kind};
 #[cfg(feature = "getrandom")]
 pub use kem::encapsulate_random;
-pub use kem::{
-    encapsulate, KemSecretKey, SharedKey, ENCAPS_COINS_LEN, SUITE_BYTE_X25519_MLKEM1024,
-};
+pub use kem::{encapsulate, KemSecretKey, SharedKey, ENCAPS_COINS_LEN};
 pub use sig::{key_set_id, signed_message, SignatureSet, SigningKeySet, VerifyingKeySet};
 pub use tagged::{
     KemCiphertext, KemPublicKey, Signature, Tagged, VerifyingKey, HEADER_LEN, MAX_SET_ENTRIES,
@@ -120,8 +118,6 @@ pub enum Error {
         /// The ciphertext's algorithm.
         got: AlgId,
     },
-    /// A single-byte suite encoding with an unknown suite byte.
-    UnknownSuiteByte(u8),
     /// Signing failed inside the algorithm.
     SigningFailed(AlgId),
     /// The OS random source failed.

@@ -20,7 +20,7 @@
 //!                          || ss_mlkem(32) || ss_x25519(32)
 //!                          || x25519_eph_pk(32) || x25519_recipient_pk(32)
 //!                          || SHA3-256(mlkem_ct) || SHA3-256(mlkem_ek)
-//!                          || len(context) as u32 LE || context )
+//!                          || len(context) as u32 BE || context )
 //! ```
 //!
 //! The combiner follows X-Wing (draft-connolly-cfrg-xwing-kem) in putting the
@@ -28,17 +28,16 @@
 //! the ML-KEM ciphertext and key and a caller context. The extra binding
 //! removes any reliance on ML-KEM ciphertext robustness, which X-Wing's proof
 //! assumes for ML-KEM-768 only. The key is secure if either X25519 or ML-KEM
-//! holds. (The context length is little-endian, unlike the tagged wire form,
-//! to stay byte-identical with River's first implementation.)
+//! holds.
 //!
-//! # Encodings
+//! The 1024 suite derives from the River lane's design (freenet/river#43):
+//! the combiner binding, 64 bytes of deterministic coins and seed keygen are
+//! River's. Labels and byte order are this crate's own.
+//!
+//! # Encoding
 //!
 //! Public keys and ciphertexts are [`KemPublicKey`] and [`KemCiphertext`] in
-//! the tagged wire form, whose body is the layout above. River's first
-//! implementation of the 1024 suite instead prefixes the body with a single
-//! suite byte `0x01`. That encoding is available for the 1024 suite only, as
-//! [`KemPublicKey::to_suite_byte_encoding`] and friends; its labels are the
-//! ones below, so River's known-answer vector is unchanged.
+//! the tagged wire form, whose body is the layout above.
 
 use crate::{AlgId, Error, KemCiphertext, KemPublicKey};
 use alloc::boxed::Box;
@@ -51,8 +50,6 @@ use zeroize::Zeroizing;
 
 /// Randomness consumed by one encapsulation.
 pub const ENCAPS_COINS_LEN: usize = 64;
-/// The suite byte of River's single-byte encoding for X25519 + ML-KEM-1024.
-pub const SUITE_BYTE_X25519_MLKEM1024: u8 = 0x01;
 
 /// The shared key from a hybrid KEM. Wiped on drop.
 pub type SharedKey = Zeroizing<[u8; 32]>;
@@ -63,15 +60,15 @@ struct Suite {
 }
 
 fn suite(alg: AlgId) -> Result<&'static Suite, Error> {
-    // The 1024 labels name River because that suite was first specified
-    // there; they are fixed forever, like the alg id.
+    // Fixed forever, like the alg ids: changing a label changes every key
+    // and shared key derived under it.
     static S768: Suite = Suite {
         keygen_context: "freenet-crypto v1 2026-12 x25519-mlkem768 keypair",
         combiner_label: b"freenet-crypto v1 x25519-mlkem768 combiner",
     };
     static S1024: Suite = Suite {
-        keygen_context: "river pq-kem v1 2026-12 x25519-mlkem1024 keypair",
-        combiner_label: b"river pq-kem v1 x25519-mlkem1024 combiner",
+        keygen_context: "freenet-crypto v1 2026-12 x25519-mlkem1024 keypair",
+        combiner_label: b"freenet-crypto v1 x25519-mlkem1024 combiner",
     };
     match alg {
         AlgId::X25519_ML_KEM_768 => Ok(&S768),
@@ -158,7 +155,7 @@ fn combine(
     h.update(x_recipient_pk);
     h.update(Sha3_256::digest(mlkem_ct));
     h.update(Sha3_256::digest(mlkem_ek));
-    h.update(clen.to_le_bytes());
+    h.update(clen.to_be_bytes());
     h.update(context);
     Ok(Zeroizing::new(h.finalize().into()))
 }
@@ -168,47 +165,6 @@ impl KemPublicKey {
     /// canonical encoding of the ML-KEM key, and a non-low-order X25519 key.
     pub fn validate(&self) -> Result<(), Error> {
         parse_public(self).map(|_| ())
-    }
-
-    /// River's single-byte encoding (`0x01 || body`). 1024 suite only.
-    pub fn to_suite_byte_encoding(&self) -> Result<Vec<u8>, Error> {
-        to_suite_byte(self.alg(), self.body())
-    }
-
-    /// Decode River's single-byte encoding. Length-checked only; call
-    /// [`validate`](Self::validate) or encapsulate to run the key checks.
-    pub fn from_suite_byte_encoding(bytes: &[u8]) -> Result<Self, Error> {
-        Self::new(AlgId::X25519_ML_KEM_1024, from_suite_byte(bytes)?)
-    }
-}
-
-impl KemCiphertext {
-    /// River's single-byte encoding (`0x01 || body`). 1024 suite only.
-    pub fn to_suite_byte_encoding(&self) -> Result<Vec<u8>, Error> {
-        to_suite_byte(self.alg(), self.body())
-    }
-
-    /// Decode River's single-byte encoding.
-    pub fn from_suite_byte_encoding(bytes: &[u8]) -> Result<Self, Error> {
-        Self::new(AlgId::X25519_ML_KEM_1024, from_suite_byte(bytes)?)
-    }
-}
-
-fn to_suite_byte(alg: AlgId, body: &[u8]) -> Result<Vec<u8>, Error> {
-    if alg != AlgId::X25519_ML_KEM_1024 {
-        return Err(Error::UnsupportedAlg(alg));
-    }
-    let mut out = Vec::with_capacity(1 + body.len());
-    out.push(SUITE_BYTE_X25519_MLKEM1024);
-    out.extend_from_slice(body);
-    Ok(out)
-}
-
-fn from_suite_byte(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    match bytes.split_first() {
-        Some((&SUITE_BYTE_X25519_MLKEM1024, body)) => Ok(body.to_vec()),
-        Some((&b, _)) => Err(Error::UnknownSuiteByte(b)),
-        None => Err(Error::Truncated),
     }
 }
 

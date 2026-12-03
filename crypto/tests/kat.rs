@@ -190,49 +190,48 @@ fn rfc8032_ed25519_test1() {
     sk.verifying_key().verify_strict(b"", &sig).unwrap();
 }
 
-/// River's own known-answer vector for X25519 + ML-KEM-1024, unchanged. The
-/// digests are over River's single-byte-suite encoding.
+/// Pins the whole KEM construction (keygen KDF, body layout, combiner) for
+/// both suites, in the tagged form.
 #[test]
-fn river_kem_1024_known_answer_is_unchanged() {
-    let sk = KemSecretKey::from_seed(AlgId::X25519_ML_KEM_1024, &[0x42; 32]).unwrap();
-    let pk = sk.public_key().to_suite_byte_encoding().unwrap();
-    let (ct, k) = encapsulate(sk.public_key(), &[0x24; 64], b"kat").unwrap();
-    assert_eq!(
-        b3(&pk),
-        "cd40e5034b49d98bd72e9440f771379e14da065bd8bff678a757494544aabd99"
-    );
-    assert_eq!(
-        b3(&ct.to_suite_byte_encoding().unwrap()),
-        "0f9da2b21822d698913877cada6235437df93492129c97f38c17cc3bbc633f10"
-    );
-    assert_eq!(
-        hex::encode(*k),
-        "46a01d003e2435049a37b298c89fa8c22692c338825a6f13a0be02bfda615251"
-    );
-    assert_eq!(*sk.decapsulate(&ct, b"kat").unwrap(), *k);
-    // And the tagged form of the same values.
-    assert_eq!(&sk.public_key().to_bytes()[6..], &pk[1..]);
-    assert_eq!(
-        &sk.public_key().to_bytes()[..6],
-        &[0x01, 0x02, 0, 0, 0x06, 0x40]
-    );
-}
-
-#[test]
-fn kem_768_known_answer() {
-    let sk = KemSecretKey::from_seed(AlgId::X25519_ML_KEM_768, &[0x42; 32]).unwrap();
-    let (ct, k) = encapsulate(sk.public_key(), &[0x24; 64], b"kat").unwrap();
-    assert_eq!(sk.public_key().to_bytes().len(), 6 + 1216);
-    assert_eq!(ct.to_bytes().len(), 6 + 1120);
-    assert_eq!(b3(&sk.public_key().to_bytes()), KAT768_PK);
-    assert_eq!(b3(&ct.to_bytes()), KAT768_CT);
-    assert_eq!(hex::encode(*k), KAT768_KEY);
-    assert_eq!(*sk.decapsulate(&ct, b"kat").unwrap(), *k);
+fn kem_known_answers() {
+    for (alg, pk_len, ct_len, pk_digest, ct_digest, key) in [
+        (
+            AlgId::X25519_ML_KEM_768,
+            1216,
+            1120,
+            KAT768_PK,
+            KAT768_CT,
+            KAT768_KEY,
+        ),
+        (
+            AlgId::X25519_ML_KEM_1024,
+            1600,
+            1600,
+            KAT1024_PK,
+            KAT1024_CT,
+            KAT1024_KEY,
+        ),
+    ] {
+        let sk = KemSecretKey::from_seed(alg, &[0x42; 32]).unwrap();
+        let (ct, k) = encapsulate(sk.public_key(), &[0x24; 64], b"kat").unwrap();
+        let pk = sk.public_key().to_bytes();
+        assert_eq!(&pk[..2], &alg.0.to_be_bytes());
+        assert_eq!(&pk[2..6], &(pk_len as u32).to_be_bytes());
+        assert_eq!(pk.len(), 6 + pk_len);
+        assert_eq!(ct.to_bytes().len(), 6 + ct_len);
+        assert_eq!(b3(&pk), pk_digest, "{alg} public key changed");
+        assert_eq!(b3(&ct.to_bytes()), ct_digest, "{alg} ciphertext changed");
+        assert_eq!(hex::encode(*k), key, "{alg} shared key changed");
+        assert_eq!(*sk.decapsulate(&ct, b"kat").unwrap(), *k);
+    }
 }
 
 const KAT768_PK: &str = "d2b28f2afcc887ca703788f6411b4f776a610c5186671f4d9b73c8295b4e7362";
 const KAT768_CT: &str = "ccc7b41fec2b6742185b7ca0bbcf7f0d9214239eba1202e0b479f4712fef1028";
-const KAT768_KEY: &str = "22cf88b698c5ee859170d70e971e21c49f2ddb323778f9520d1a2392ede3ea40";
+const KAT768_KEY: &str = "be49c7256c58324ba590558adc8134a141f8c8472aa5141ac208256b720f573e";
+const KAT1024_PK: &str = "b6e7ed58aefc1c63f7ca2d8d7a72afa757e6437210d1052601ab03675f4c81b9";
+const KAT1024_CT: &str = "1f32d33bfe0411745b324e525fc31bea7e1132515a16b04ea0e13dfa442833cd";
+const KAT1024_KEY: &str = "2be17fa5b4ca20fa8eb1a922fbf22242865441a0b56c10a5fddc8ed5d5e4c0f9";
 
 /// Pins key derivation, the signed-message framing, the set encoding and
 /// `key_set_id` for the default algorithms. ML-DSA signing is deterministic,

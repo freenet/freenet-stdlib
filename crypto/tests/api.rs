@@ -488,44 +488,6 @@ fn kem_rejects_suite_mismatch_and_non_kem_algs() {
     assert!(format!("{a:?}").contains("768"));
 }
 
-#[test]
-fn suite_byte_encoding_is_1024_only() {
-    let sk = KemSecretKey::from_seed(AlgId::X25519_ML_KEM_1024, &[6; 32]).unwrap();
-    let raw = sk.public_key().to_suite_byte_encoding().unwrap();
-    assert_eq!(raw[0], SUITE_BYTE_X25519_MLKEM1024);
-    assert_eq!(raw.len(), 1601);
-    assert_eq!(
-        KemPublicKey::from_suite_byte_encoding(&raw).unwrap(),
-        *sk.public_key()
-    );
-    let mut bad = raw.clone();
-    bad[0] = 2;
-    assert_eq!(
-        KemPublicKey::from_suite_byte_encoding(&bad),
-        Err(Error::UnknownSuiteByte(2))
-    );
-    assert_eq!(
-        KemPublicKey::from_suite_byte_encoding(&[]),
-        Err(Error::Truncated)
-    );
-    assert!(matches!(
-        KemPublicKey::from_suite_byte_encoding(&raw[..1600]),
-        Err(Error::BadLength { .. })
-    ));
-    let (ct, _) = encapsulate(sk.public_key(), &coins(6), b"").unwrap();
-    let raw_ct = ct.to_suite_byte_encoding().unwrap();
-    assert_eq!(
-        KemCiphertext::from_suite_byte_encoding(&raw_ct).unwrap(),
-        ct
-    );
-
-    let s768 = KemSecretKey::from_seed(AlgId::X25519_ML_KEM_768, &[6; 32]).unwrap();
-    assert_eq!(
-        s768.public_key().to_suite_byte_encoding(),
-        Err(Error::UnsupportedAlg(AlgId::X25519_ML_KEM_768))
-    );
-}
-
 #[cfg(feature = "getrandom")]
 #[test]
 fn os_random_key_generation_and_encapsulation() {

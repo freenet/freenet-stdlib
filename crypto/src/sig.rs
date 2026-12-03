@@ -10,7 +10,7 @@
 //! ```
 //!
 //! The domain names the application and purpose (for example
-//! `b"river room-state v2"`) and must not be empty. The algorithm id is inside
+//! `b"myapp room-state v2"`) and must not be empty. The algorithm id is inside
 //! the signed bytes, so a signature cannot be presented under another id.
 //! ML-DSA and SLH-DSA are used in pure mode with an empty FIPS context string;
 //! the domain above does that job.
