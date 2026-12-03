@@ -1,0 +1,42 @@
+[package]
+name = "freenet-crypto"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+publish = true
+description = "Algorithm-tagged hybrid post-quantum signatures and key encapsulation for Freenet contracts, delegates and apps"
+license = "LGPL-3.0-only"
+repository = "https://github.com/freenet/freenet-stdlib"
+keywords = ["freenet", "post-quantum", "ml-kem", "ml-dsa", "hybrid"]
+categories = ["cryptography", "no-std"]
+
+# Every dependency has `default-features = false`. Nothing here may reach
+# `getrandom` or `rand` unless the caller enables this crate's `getrandom`
+# feature: the node's WASM runtime cannot instantiate a module that imports
+# them (see README.md).
+[dependencies]
+blake3 = { version = "1.5", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["zeroize"] }
+getrandom = { version = "0.3", default-features = false, optional = true }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["zeroize"] }
+ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"] }
+serde = { version = "1", default-features = false, features = ["alloc"], optional = true }
+sha3 = { version = "0.12", default-features = false }
+slh-dsa = { version = "=0.2.0-rc.5", default-features = false, features = ["zeroize"], optional = true }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.7", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+proptest = "1"
+serde_json = "1"
+hex = "0.4"
+
+[features]
+default = []
+# OS randomness for key generation and encapsulation. Never enable in a
+# contract or delegate.
+getrandom = ["dep:getrandom"]
+serde = ["dep:serde"]
+# SLH-DSA-SHA2-128s. The only RustCrypto release is a release candidate:
+# do NOT enable in WASM shipped to users until a stable `slh-dsa` exists.
+slh-dsa = ["dep:slh-dsa"]

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["rust", "rust-macros"]
+members = ["rust", "rust-macros", "crypto"]
 
 [profile.dev.package."*"]
 opt-level = 3
