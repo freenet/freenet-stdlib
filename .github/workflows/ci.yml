@@ -127,6 +127,18 @@ jobs:
             exit 1
           fi
 
+      # freenet-crypto has its own release cadence. If freenet-stdlib depended
+      # on it, every change here would change the code hash of every contract
+      # and delegate built on stdlib. Optional and dev dependencies count.
+      - name: freenet-stdlib does not depend on freenet-crypto
+        run: |
+          set -o pipefail
+          tree="$(cargo tree -p freenet-stdlib -p freenet-macros --all-features -e normal,build,dev --prefix none)"
+          if echo "$tree" | grep -E '^freenet-crypto '; then
+            echo "freenet-stdlib or freenet-macros depends on freenet-crypto" >&2
+            exit 1
+          fi
+
   wasm_manifest:
     name: Delegate manifest survives a wasm32 release build
 

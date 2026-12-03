@@ -19,9 +19,12 @@
 //! | `0x0101` | X25519 + ML-KEM-768 hybrid KEM     |      1,216 |                  1,120 |
 //! | `0x0102` | X25519 + ML-KEM-1024 hybrid KEM    |      1,600 |                  1,600 |
 //!
-//! Signature algorithms use `0x0001..=0x00ff`, KEMs use `0x0101..=0x01ff`.
-//! SLH-DSA has a reserved id and a known length in every build, but signing
-//! and verifying with it needs the `slh-dsa` feature.
+//! Signature algorithms use `0x0001..=0x00ff` and KEMs use `0x0101..=0x01ff`.
+//! The ranges are enforced on decode, including for unknown ids, so an id
+//! registered later can never turn bytes that decode today into a
+//! wrong-kind error. Every other id (`0x0000`, `0x0100`, `0x0200..`) is
+//! rejected. SLH-DSA has a reserved id and a known length in every build, but
+//! signing and verifying with it needs the `slh-dsa` feature.
 
 use core::fmt;
 
@@ -43,6 +46,14 @@ impl AlgId {
     pub const X25519_ML_KEM_768: AlgId = AlgId(0x0101);
     /// X25519 + ML-KEM-1024 hybrid KEM with a SHA3-256 combiner.
     pub const X25519_ML_KEM_1024: AlgId = AlgId(0x0102);
+
+    /// Whether this is a post-quantum signature algorithm (ML-DSA or SLH-DSA).
+    pub fn is_post_quantum_signature(self) -> bool {
+        matches!(
+            self,
+            AlgId::ML_DSA_65 | AlgId::ML_DSA_87 | AlgId::SLH_DSA_SHA2_128S
+        )
+    }
 
     /// Human-readable name, or `None` for an id this build does not know.
     pub fn name(self) -> Option<&'static str> {
@@ -73,6 +84,20 @@ impl fmt::Display for AlgId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self, f)
     }
+}
+
+/// The recommended required set for hybrid signatures: Ed25519 plus
+/// ML-DSA-65. Use ML-DSA-87 instead of (or as well as) ML-DSA-65 where size
+/// does not matter.
+pub const HYBRID_DEFAULT: &[AlgId] = &[AlgId::ED25519, AlgId::ML_DSA_65];
+
+/// Whether `required` contains at least one post-quantum signature algorithm.
+///
+/// Check this whenever a required set comes from configuration, and before
+/// accepting a change to it: a set without one (`&[AlgId::ED25519]`) gives no
+/// protection against a quantum forger.
+pub fn contains_post_quantum(required: &[AlgId]) -> bool {
+    required.iter().any(|a| a.is_post_quantum_signature())
 }
 
 /// What a tagged value is. The same algorithm id has a different exact length
@@ -157,6 +182,13 @@ impl Kind {
 /// carried as opaque bytes. `Err` means the id is known but belongs to the
 /// other family (for example a KEM id in a signature slot).
 pub(crate) fn exact_len(alg: AlgId, kind: Kind) -> Result<Option<usize>, crate::Error> {
+    let in_range = match kind.family() {
+        Family::Signature => (0x0001..=0x00ff).contains(&alg.0),
+        Family::Kem => (0x0101..=0x01ff).contains(&alg.0),
+    };
+    if !in_range {
+        return Err(crate::Error::WrongKind { alg, kind });
+    }
     let Some(i) = info(alg) else {
         return Ok(None);
     };

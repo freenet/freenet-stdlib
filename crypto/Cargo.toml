@@ -9,6 +9,7 @@ license = "LGPL-3.0-only"
 repository = "https://github.com/freenet/freenet-stdlib"
 keywords = ["freenet", "post-quantum", "ml-kem", "ml-dsa", "hybrid"]
 categories = ["cryptography", "no-std"]
+readme = "README.md"
 
 # Every dependency has `default-features = false`. Nothing here may reach
 # `getrandom` or `rand` unless the caller enables this crate's `getrandom`
@@ -18,8 +19,12 @@ categories = ["cryptography", "no-std"]
 blake3 = { version = "1.5", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["zeroize"] }
 getrandom = { version = "0.3", default-features = false, optional = true }
-ml-dsa = { version = "0.1.2", default-features = false, features = ["zeroize"] }
-ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"] }
+# ml-kem and ml-dsa are pinned exactly: every output byte of this crate is a
+# wire format, and these are young crates. Bump them only in a release that
+# re-runs the known-answer tests.
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["zeroize"] }
+# `hazmat` makes `encapsulate_deterministic` a documented API.
+ml-kem = { version = "=0.3.4", default-features = false, features = ["hazmat", "zeroize"] }
 serde = { version = "1", default-features = false, features = ["alloc"], optional = true }
 sha3 = { version = "0.12", default-features = false }
 slh-dsa = { version = "=0.2.0-rc.5", default-features = false, features = ["zeroize"], optional = true }

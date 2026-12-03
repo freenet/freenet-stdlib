@@ -53,10 +53,29 @@ fn check_len(kind: Kind, alg: AlgId, len: usize) -> Result<(), Error> {
     }
 }
 
+/// Per-algorithm body checks that make the encoding unique per value.
+/// Ed25519 verifying keys must decode to a point and re-encode to the same
+/// bytes, so one key cannot appear under two encodings (and two
+/// `key_set_id`s). ML-DSA and SLH-DSA verifying keys have no non-canonical
+/// encodings.
+fn check_body(kind: Kind, alg: AlgId, body: &[u8]) -> Result<(), Error> {
+    if kind == Kind::VerifyingKey && alg == AlgId::ED25519 {
+        let arr: [u8; 32] = body.try_into().expect("length checked first");
+        let canonical = ed25519_dalek::VerifyingKey::from_bytes(&arr)
+            .map(|k| k.to_edwards().compress().to_bytes() == arr)
+            .unwrap_or(false);
+        if !canonical {
+            return Err(Error::InvalidKey(alg));
+        }
+    }
+    Ok(())
+}
+
 impl Tagged {
     /// Wrap `bytes` as a value of `kind` under `alg`, checking its length.
     pub fn new(kind: Kind, alg: AlgId, bytes: Vec<u8>) -> Result<Self, Error> {
         check_len(kind, alg, bytes.len())?;
+        check_body(kind, alg, &bytes)?;
         Ok(Self { alg, bytes })
     }
 
@@ -77,6 +96,7 @@ impl Tagged {
             return Err(Error::Truncated);
         }
         let (bytes, rest) = body.split_at(len);
+        check_body(kind, alg, bytes)?;
         Ok((
             Self {
                 alg,

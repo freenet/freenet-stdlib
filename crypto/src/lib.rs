@@ -18,7 +18,14 @@
 //! Every byte this crate produces is a wire format: a contract or delegate
 //! that depends on it gets a new code hash, and so a new key, whenever its
 //! output or its code changes. Releases are rare and are never a dependency of
-//! `freenet-stdlib` itself.
+//! `freenet-stdlib` itself. `ml-kem` and `ml-dsa` are pinned exactly;
+//! applications that build contracts or delegates should commit their
+//! `Cargo.lock` so the remaining dependencies do not move between builds.
+//!
+//! # Minimum Rust version
+//!
+//! 1.87, required by `ml-kem` and `ml-dsa` (freenet-stdlib itself needs only
+//! 1.80).
 //!
 //! # WASM
 //!
@@ -40,7 +47,7 @@ pub mod kem;
 pub mod sig;
 pub mod tagged;
 
-pub use alg::{AlgId, Kind};
+pub use alg::{contains_post_quantum, AlgId, Kind, HYBRID_DEFAULT};
 #[cfg(feature = "getrandom")]
 pub use kem::encapsulate_random;
 pub use kem::{encapsulate, KemSecretKey, SharedKey, ENCAPS_COINS_LEN};
@@ -77,8 +84,8 @@ pub enum Error {
     },
     /// Algorithm id `0x0000`, which is reserved.
     ReservedAlg,
-    /// A known algorithm appeared where a value of another kind was expected
-    /// (for example a KEM id in a signature set).
+    /// An id outside the id range of the kind expected (for example a KEM id
+    /// in a signature set, or `0x0200`). See the [`alg` module docs](crate::alg).
     WrongKind {
         /// The algorithm.
         alg: AlgId,
@@ -94,20 +101,28 @@ pub enum Error {
     NotSorted,
     /// A set held more than [`MAX_SET_ENTRIES`] entries.
     TooManyEntries,
-    /// An empty list of algorithms (required set, or key generation).
+    /// An empty required set passed to verification.
     EmptyRequiredSet,
+    /// An empty algorithm list passed to key generation.
+    EmptyAlgList,
+    /// A signature outside the required set, rejected by
+    /// [`VerifyingKeySet::verify_exact`].
+    UnexpectedSignature(AlgId),
+
     /// An empty signing domain.
     EmptyDomain,
-    /// A domain or KEM context longer than `u32::MAX` bytes.
+    /// A signing or key-set domain longer than `u32::MAX` bytes.
     DomainTooLong,
+    /// A KEM context longer than `u32::MAX` bytes.
+    ContextTooLong,
     /// A required algorithm had no key in the verifying-key set.
     MissingKey(AlgId),
     /// A required algorithm had no signature in the signature set.
     MissingSignature(AlgId),
     /// A required algorithm's signature did not verify.
     InvalidSignature(AlgId),
-    /// A key failed its algorithm's own checks (Ed25519 point decoding,
-    /// FIPS 203 modulus or canonical-encoding check).
+    /// A key failed its algorithm's own checks (Ed25519 point decoding or
+    /// canonical encoding, FIPS 203 modulus or canonical-encoding check).
     InvalidKey(AlgId),
     /// An X25519 exchange produced the all-zero output (low-order point).
     NonContributoryX25519,

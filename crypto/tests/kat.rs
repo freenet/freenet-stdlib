@@ -190,6 +190,84 @@ fn rfc8032_ed25519_test1() {
     sk.verifying_key().verify_strict(b"", &sig).unwrap();
 }
 
+// RFC 7748 section 6.1 (X25519 Diffie-Hellman).
+const RFC7748_A_PRIV: &str = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
+const RFC7748_A_PUB: &str = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+const RFC7748_B_PRIV: &str = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb";
+const RFC7748_B_PUB: &str = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
+const RFC7748_SHARED: &str = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
+
+fn arr32(h: &str) -> [u8; 32] {
+    hex::decode(h).unwrap().try_into().unwrap()
+}
+
+#[test]
+fn rfc7748_x25519() {
+    use x25519_dalek::{PublicKey, StaticSecret};
+    let a = StaticSecret::from(arr32(RFC7748_A_PRIV));
+    let b = StaticSecret::from(arr32(RFC7748_B_PRIV));
+    assert_eq!(PublicKey::from(&a).to_bytes(), arr32(RFC7748_A_PUB));
+    assert_eq!(PublicKey::from(&b).to_bytes(), arr32(RFC7748_B_PUB));
+    let k = a.diffie_hellman(&PublicKey::from(arr32(RFC7748_B_PUB)));
+    assert_eq!(k.to_bytes(), arr32(RFC7748_SHARED));
+}
+
+/// Checks `encapsulate` against external vectors and the written
+/// specification, not against its own earlier output.
+///
+/// The recipient key is RFC 7748's Bob X25519 key followed by an ACVP ML-KEM
+/// encapsulation key, and the coins are RFC 7748's Alice secret followed by
+/// the ACVP message `m`. So the X25519 shared secret, the ML-KEM ciphertext
+/// and the ML-KEM shared secret are all known from the vectors, and the
+/// expected key is recomputed here from the combiner as specified in the
+/// `kem` module docs.
+#[test]
+fn hybrid_encapsulation_matches_external_vectors_and_spec() {
+    let v = acvp();
+    let cases = v["mlkem_encaps"].as_array().unwrap();
+    assert_eq!(cases.len(), 2);
+    for c in cases {
+        let (alg, label) = match c["param"].as_str().unwrap() {
+            "ML-KEM-768" => (
+                AlgId::X25519_ML_KEM_768,
+                &b"freenet-crypto v1 x25519-mlkem768 combiner"[..],
+            ),
+            "ML-KEM-1024" => (
+                AlgId::X25519_ML_KEM_1024,
+                &b"freenet-crypto v1 x25519-mlkem1024 combiner"[..],
+            ),
+            p => panic!("{p}"),
+        };
+        let ek = hx(&c["ek"]);
+        let pk = KemPublicKey::new(alg, [&arr32(RFC7748_B_PUB)[..], &ek].concat()).unwrap();
+        let mut coins = [0u8; 64];
+        coins[..32].copy_from_slice(&arr32(RFC7748_A_PRIV));
+        coins[32..].copy_from_slice(&hx(&c["m"]));
+        let context = b"external vector context";
+        let (ct, key) = encapsulate(&pk, &coins, context).unwrap();
+
+        // Ciphertext body = Alice's X25519 public key || ACVP ciphertext.
+        let body = ct.body();
+        assert_eq!(&body[..32], &arr32(RFC7748_A_PUB));
+        let ct_m_digest = c["c_sha3"].as_str().unwrap();
+        assert_eq!(sha3(&body[32..]), ct_m_digest, "tc {}", c["tcId"]);
+
+        // Combiner, from the specification.
+        let mut h = Sha3_256::new();
+        h.update(label);
+        h.update(hx(&c["k"])); // ss_mlkem from ACVP
+        h.update(arr32(RFC7748_SHARED)); // ss_x25519 from RFC 7748
+        h.update(arr32(RFC7748_A_PUB)); // ephemeral public key
+        h.update(arr32(RFC7748_B_PUB)); // recipient X25519 public key
+        h.update(hex::decode(ct_m_digest).unwrap()); // SHA3-256(mlkem_ct)
+        h.update(Sha3_256::digest(&ek)); // SHA3-256(mlkem_ek)
+        h.update((context.len() as u32).to_be_bytes());
+        h.update(context);
+        let expected: [u8; 32] = h.finalize().into();
+        assert_eq!(*key, expected, "tc {}", c["tcId"]);
+    }
+}
+
 /// Pins the whole KEM construction (keygen KDF, body layout, combiner) for
 /// both suites, in the tagged form.
 #[test]

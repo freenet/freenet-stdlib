@@ -21,7 +21,27 @@
 //! (contract parameters or owner-signed configuration), never from the
 //! signature set. Every required algorithm must have a key and a valid
 //! signature. Signatures under algorithms that are not required, including
-//! unknown ones, are ignored.
+//! unknown ones, are ignored. [`VerifyingKeySet::verify_exact`] instead
+//! rejects any signature outside the required set.
+//!
+//! Use [`HYBRID_DEFAULT`](crate::HYBRID_DEFAULT) unless there is a reason not
+//! to, and check any configured required set with
+//! [`contains_post_quantum`](crate::contains_post_quantum): a change to the
+//! required set must never drop the last post-quantum algorithm.
+//!
+//! # What a signature set does not bind
+//!
+//! - **Other entries.** Each signature covers only its own algorithm's
+//!   message. Anyone can strip a signature that is not required, or add
+//!   entries under other ids (up to [`MAX_SET_ENTRIES`](crate::MAX_SET_ENTRIES)
+//!   of up to [`MAX_UNKNOWN_LEN`](crate::MAX_UNKNOWN_LEN) bytes each), without
+//!   breaking [`verify`](VerifyingKeySet::verify). So one signed payload has
+//!   many valid encoded sets. A contract that stores or hashes the encoded set
+//!   should use [`verify_exact`](VerifyingKeySet::verify_exact).
+//! - **The other keys.** Nothing ties the Ed25519 key to the ML-DSA key: a
+//!   verifying-key set can be assembled from components of different
+//!   identities. An identity is its [`key_set_id`], and a verifier must check
+//!   the keys it is given against that id.
 
 use crate::tagged::{canonicalize, decode_set, encode_set, Tagged};
 use crate::{AlgId, Error, Kind, Signature, VerifyingKey};
@@ -47,7 +67,9 @@ fn derive_seed(seed: &[u8; 32], alg: AlgId, out: &mut [u8]) {
     let mut h = blake3::Hasher::new_derive_key(SIGNING_SEED_CONTEXT);
     h.update(&alg.0.to_be_bytes());
     h.update(seed);
-    h.finalize_xof().fill(out);
+    let mut reader = h.finalize_xof();
+    reader.fill(out);
+    zeroize::Zeroize::zeroize(&mut reader);
     zeroize::Zeroize::zeroize(&mut h);
 }
 
@@ -57,15 +79,16 @@ impl SigningKey {
         derive_seed(seed, alg, &mut k[..]);
         let mut k32 = Zeroizing::new([0u8; 32]);
         k32.copy_from_slice(&k[..32]);
+        let ml_seed: Zeroizing<ml_dsa::Seed> = Zeroizing::new((*k32).into());
         Ok(match alg {
             AlgId::ED25519 => {
                 SigningKey::Ed25519(Box::new(ed25519_dalek::SigningKey::from_bytes(&k32)))
             }
             AlgId::ML_DSA_65 => {
-                SigningKey::MlDsa65(Box::new(ml_dsa::SigningKey::from_seed(&(*k32).into())))
+                SigningKey::MlDsa65(Box::new(ml_dsa::SigningKey::from_seed(&ml_seed)))
             }
             AlgId::ML_DSA_87 => {
-                SigningKey::MlDsa87(Box::new(ml_dsa::SigningKey::from_seed(&(*k32).into())))
+                SigningKey::MlDsa87(Box::new(ml_dsa::SigningKey::from_seed(&ml_seed)))
             }
             #[cfg(feature = "slh-dsa")]
             AlgId::SLH_DSA_SHA2_128S => SigningKey::SlhDsa128s(Box::new(
@@ -209,7 +232,7 @@ impl SigningKeySet {
     /// build.
     pub fn from_seed(seed: &[u8; 32], algs: &[AlgId]) -> Result<Self, Error> {
         if algs.is_empty() {
-            return Err(Error::EmptyRequiredSet);
+            return Err(Error::EmptyAlgList);
         }
         let mut sorted = algs.to_vec();
         sorted.sort();
@@ -317,6 +340,24 @@ impl VerifyingKeySet {
             verify_one(key, sig, &signed_message(domain, alg, payload)?)?;
         }
         Ok(())
+    }
+
+    /// Like [`verify`](Self::verify), but also rejects any signature in
+    /// `sigs` whose algorithm is not in `required`, known or not. Use it where
+    /// the encoded set is stored or hashed, so a signed payload has exactly
+    /// one accepted encoding.
+    pub fn verify_exact(
+        &self,
+        required: &[AlgId],
+        domain: &[u8],
+        payload: &[u8],
+        sigs: &SignatureSet,
+    ) -> Result<(), Error> {
+        self.verify(required, domain, payload, sigs)?;
+        match sigs.sigs.iter().find(|s| !required.contains(&s.alg())) {
+            Some(extra) => Err(Error::UnexpectedSignature(extra.alg())),
+            None => Ok(()),
+        }
     }
 }
 

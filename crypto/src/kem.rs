@@ -4,6 +4,13 @@
 //!
 //! Key pair, derived deterministically from a 32-byte seed:
 //!
+//! Labels (ASCII, fixed forever):
+//!
+//! | Suite | `KEYGEN_CONTEXT` | `COMBINER_LABEL` |
+//! |---|---|---|
+//! | `0x0101` X25519+ML-KEM-768 | `freenet-crypto v1 2026-12 x25519-mlkem768 keypair` | `freenet-crypto v1 x25519-mlkem768 combiner` |
+//! | `0x0102` X25519+ML-KEM-1024 | `freenet-crypto v1 2026-12 x25519-mlkem1024 keypair` | `freenet-crypto v1 x25519-mlkem1024 combiner` |
+//!
 //! ```text
 //! okm[0..96]  = BLAKE3-XOF(derive_key(KEYGEN_CONTEXT[suite], seed))
 //! x25519_sk   = okm[0..32]                       (clamped by x25519-dalek)
@@ -11,8 +18,13 @@
 //! public body = x25519_pk(32) || mlkem_ek
 //! ```
 //!
-//! Encapsulation takes 64 bytes of `coins`: 32 for the X25519 ephemeral secret
-//! and 32 for the ML-KEM message `m`.
+//! Encapsulation takes 64 bytes of `coins`: `coins[0..32]` is the X25519
+//! ephemeral secret (clamped by x25519-dalek) and `coins[32..64]` is the
+//! FIPS 203 message `m` passed to `ML-KEM.Encaps_internal`.
+//! `ss_mlkem` and `mlkem_ct` are that function's outputs, and `ss_x25519` is
+//! the RFC 7748 X25519 output. `tests/kat.rs` recomputes this whole
+//! construction from the specification below, using NIST ACVP and RFC 7748
+//! vectors.
 //!
 //! ```text
 //! ciphertext body = x25519_eph_pk(32) || mlkem_ct
@@ -146,7 +158,7 @@ fn combine(
     mlkem_ek: &[u8],
     context: &[u8],
 ) -> Result<SharedKey, Error> {
-    let clen = u32::try_from(context.len()).map_err(|_| Error::DomainTooLong)?;
+    let clen = u32::try_from(context.len()).map_err(|_| Error::ContextTooLong)?;
     let mut h = Sha3_256::new();
     h.update(label);
     h.update(ss_m);
@@ -254,7 +266,9 @@ impl KemSecretKey {
         let mut okm = Zeroizing::new([0u8; 96]);
         let mut h = blake3::Hasher::new_derive_key(s.keygen_context);
         h.update(seed);
-        h.finalize_xof().fill(&mut okm[..]);
+        let mut reader = h.finalize_xof();
+        reader.fill(&mut okm[..]);
+        zeroize::Zeroize::zeroize(&mut reader);
         zeroize::Zeroize::zeroize(&mut h);
 
         let mut x_sk = Zeroizing::new([0u8; 32]);
@@ -299,9 +313,10 @@ impl KemSecretKey {
 
     /// Recover the shared key. `context` must equal the sender's.
     ///
-    /// ML-KEM decapsulation does not fail on a tampered ciphertext (implicit
-    /// rejection returns a pseudorandom key), so tampering shows up as an
-    /// AEAD failure in the caller, not here.
+    /// Fails only on a suite mismatch or a low-order X25519 ephemeral key.
+    /// Any other tampering is not detected here: ML-KEM's implicit rejection
+    /// returns a pseudorandom key, so it shows up as an AEAD failure in the
+    /// caller.
     pub fn decapsulate(&self, ct: &KemCiphertext, context: &[u8]) -> Result<SharedKey, Error> {
         let alg = self.public.alg();
         if ct.alg() != alg {
@@ -312,20 +327,20 @@ impl KemSecretKey {
         }
         let s = suite(alg)?;
         let (eph, ct_m) = ct.body().split_at(32);
-        let eph: [u8; 32] = eph.try_into().map_err(|_| Error::Truncated)?;
+        // Lengths are an invariant of the tagged types, checked on construction.
+        let eph: [u8; 32] = eph.try_into().expect("tagged ciphertext length");
         let eph = XPublic::from(eph);
         let ss_x = self.x25519.diffie_hellman(&eph);
         if !ss_x.was_contributory() {
             return Err(Error::NonContributoryX25519);
         }
-        // Lengths were checked when the tagged values were built.
-        let bad = || Error::Truncated;
+        let len = "tagged ciphertext length";
         let ss_m = Zeroizing::new(match &self.dk {
-            Dk::K768(dk) => dk.decapsulate(&Array::try_from(ct_m).map_err(|_| bad())?),
-            Dk::K1024(dk) => dk.decapsulate(&Array::try_from(ct_m).map_err(|_| bad())?),
+            Dk::K768(dk) => dk.decapsulate(&Array::try_from(ct_m).expect(len)),
+            Dk::K1024(dk) => dk.decapsulate(&Array::try_from(ct_m).expect(len)),
         });
         let (x_pk, ek) = self.public.body().split_at(32);
-        let x_pk: &[u8; 32] = x_pk.try_into().map_err(|_| Error::Truncated)?;
+        let x_pk: &[u8; 32] = x_pk.try_into().expect("tagged public key length");
         combine(
             s.combiner_label,
             ss_m.as_slice(),

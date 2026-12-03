@@ -7,6 +7,13 @@ const DEFAULT: [AlgId; 2] = [AlgId::ED25519, AlgId::ML_DSA_65];
 const ALL: [AlgId; 3] = [AlgId::ED25519, AlgId::ML_DSA_65, AlgId::ML_DSA_87];
 const UNKNOWN: AlgId = AlgId(0x00f0);
 
+/// A canonical Ed25519 verifying key (the identity point).
+const ED_KEY: [u8; 32] = {
+    let mut k = [0u8; 32];
+    k[0] = 1;
+    k
+};
+
 fn header(alg: u16, len: u32) -> Vec<u8> {
     let mut v = alg.to_be_bytes().to_vec();
     v.extend_from_slice(&len.to_be_bytes());
@@ -41,10 +48,10 @@ fn tagged_rejects_truncation_and_trailing_bytes() {
         VerifyingKey::from_bytes(&[0, 1, 0, 0, 0]),
         Err(Error::Truncated)
     );
-    let mut e = entry(0x0001, &[7; 32]);
+    let mut e = entry(0x0001, &ED_KEY);
     e.pop();
     assert_eq!(VerifyingKey::from_bytes(&e), Err(Error::Truncated));
-    let mut e = entry(0x0001, &[7; 32]);
+    let mut e = entry(0x0001, &ED_KEY);
     e.push(0);
     assert_eq!(VerifyingKey::from_bytes(&e), Err(Error::TrailingBytes));
 }
@@ -91,6 +98,44 @@ fn tagged_rejects_reserved_and_wrong_kind() {
         KemPublicKey::new(AlgId::ED25519, vec![0; 32]),
         Err(Error::WrongKind { .. })
     ));
+    // Unknown ids must still sit in their kind's range: signatures
+    // 0x0001..=0x00ff, KEMs 0x0101..=0x01ff, nothing else.
+    for id in [0x0100u16, 0x0101, 0x01f0, 0x0200, 0xffff] {
+        assert_eq!(
+            Signature::from_bytes(&entry(id, b"x")),
+            Err(Error::WrongKind {
+                alg: AlgId(id),
+                kind: Kind::Signature
+            })
+        );
+    }
+    for id in [0x00f0u16, 0x0100, 0x0200] {
+        assert!(matches!(
+            KemCiphertext::from_bytes(&entry(id, b"x")),
+            Err(Error::WrongKind { .. })
+        ));
+    }
+    assert!(KemCiphertext::from_bytes(&entry(0x01f0, b"x")).is_ok());
+}
+
+#[test]
+fn non_canonical_ed25519_key_is_rejected() {
+    // y = p + 1 encodes the same point as y = 1, non-canonically.
+    let mut y = [0xffu8; 32];
+    y[0] = 0xee;
+    y[31] = 0x7f;
+    assert_eq!(
+        VerifyingKey::new(AlgId::ED25519, y.to_vec()),
+        Err(Error::InvalidKey(AlgId::ED25519))
+    );
+    assert_eq!(
+        VerifyingKey::from_bytes(&entry(0x0001, &y)),
+        Err(Error::InvalidKey(AlgId::ED25519))
+    );
+    // The canonical encoding of the same point is accepted.
+    let mut one = [0u8; 32];
+    one[0] = 1;
+    assert!(VerifyingKey::new(AlgId::ED25519, one.to_vec()).is_ok());
 }
 
 #[test]
@@ -135,7 +180,7 @@ fn sets_reject_duplicates_disorder_and_oversize() {
     assert_eq!(SignatureSet::from_bytes(&[]).unwrap().signatures().len(), 0);
 
     let many: Vec<u8> = (0..=MAX_SET_ENTRIES as u16)
-        .flat_map(|i| entry(0x1000 + i, b"x"))
+        .flat_map(|i| entry(0x0010 + i, b"x"))
         .collect();
     assert_eq!(SignatureSet::from_bytes(&many), Err(Error::TooManyEntries));
 
@@ -233,6 +278,50 @@ fn verify_rejects_empty_and_unsupported_required_sets() {
 }
 
 #[test]
+fn verify_exact_rejects_entries_outside_required() {
+    let sk = keys(16, &ALL);
+    let vk = sk.verifying_keys();
+    let sigs = sk.sign(DOMAIN, b"m").unwrap();
+    vk.verify_exact(&ALL, DOMAIN, b"m", &sigs).unwrap();
+    // A known signature that is not required.
+    assert_eq!(
+        vk.verify_exact(&DEFAULT, DOMAIN, b"m", &sigs),
+        Err(Error::UnexpectedSignature(AlgId::ML_DSA_87))
+    );
+    vk.verify(&DEFAULT, DOMAIN, b"m", &sigs).unwrap();
+    // An unknown entry.
+    let mut bytes = sigs.to_bytes();
+    bytes.extend_from_slice(&entry(UNKNOWN.0, b"pad"));
+    let padded = SignatureSet::from_bytes(&bytes).unwrap();
+    vk.verify(&ALL, DOMAIN, b"m", &padded).unwrap();
+    assert_eq!(
+        vk.verify_exact(&ALL, DOMAIN, b"m", &padded),
+        Err(Error::UnexpectedSignature(UNKNOWN))
+    );
+    // It still runs every check `verify` runs.
+    assert_eq!(
+        vk.verify_exact(&ALL, DOMAIN, b"x", &sigs),
+        Err(Error::InvalidSignature(AlgId::ED25519))
+    );
+}
+
+#[test]
+fn hybrid_helpers() {
+    assert!(contains_post_quantum(HYBRID_DEFAULT));
+    assert!(HYBRID_DEFAULT.contains(&AlgId::ED25519));
+    assert!(!contains_post_quantum(&[AlgId::ED25519]));
+    assert!(!contains_post_quantum(&[]));
+    assert!(contains_post_quantum(&[AlgId::SLH_DSA_SHA2_128S]));
+    assert!(contains_post_quantum(&[AlgId::ED25519, AlgId::ML_DSA_87]));
+    assert!(!contains_post_quantum(&[AlgId::X25519_ML_KEM_768]));
+    let sk = keys(17, HYBRID_DEFAULT);
+    let sigs = sk.sign(DOMAIN, b"m").unwrap();
+    sk.verifying_keys()
+        .verify_exact(HYBRID_DEFAULT, DOMAIN, b"m", &sigs)
+        .unwrap();
+}
+
+#[test]
 fn unknown_extra_signatures_are_ignored() {
     let sk = keys(8, &DEFAULT);
     let vk = sk.verifying_keys();
@@ -315,7 +404,7 @@ fn key_generation_rejects_bad_alg_lists() {
     let seed = [0u8; 32];
     assert!(matches!(
         SigningKeySet::from_seed(&seed, &[]),
-        Err(Error::EmptyRequiredSet)
+        Err(Error::EmptyAlgList)
     ));
     assert!(matches!(
         SigningKeySet::from_seed(&seed, &[AlgId::ED25519, AlgId::ED25519]),
@@ -413,10 +502,8 @@ fn kem_binds_context_recipient_and_both_halves() {
         let mut body = ct.body().to_vec();
         body[5] ^= 1;
         let t = KemCiphertext::new(alg, body).unwrap();
-        match sk.decapsulate(&t, b"dm") {
-            Ok(k2) => assert_ne!(*k2, *k),
-            Err(e) => assert_eq!(e, Error::NonContributoryX25519),
-        }
+        // (A flipped bit gives a different, non-low-order point.)
+        assert_ne!(*sk.decapsulate(&t, b"dm").unwrap(), *k);
         // Each half of the coins changes the key.
         let mut c = coins(2);
         c[40] ^= 0xff;
