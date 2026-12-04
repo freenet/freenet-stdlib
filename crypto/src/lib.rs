@@ -18,7 +18,7 @@
 //! Every byte this crate produces is a wire format: a contract or delegate
 //! that depends on it gets a new code hash, and so a new key, whenever its
 //! output or its code changes. Releases are rare and are never a dependency of
-//! `freenet-stdlib` itself. `ml-kem` and `ml-dsa` are pinned exactly;
+//! `freenet-stdlib` itself. `ml-kem`, `ml-dsa` and `slh-dsa` are pinned exactly;
 //! applications that build contracts or delegates should commit their
 //! `Cargo.lock` so the remaining dependencies do not move between builds.
 //!
@@ -32,9 +32,17 @@
 //! With default features the crate builds for `wasm32-unknown-unknown` and
 //! links neither `getrandom` nor `rand`, which the node's WASM runtime cannot
 //! instantiate. The `getrandom` feature adds OS-random key generation and
-//! encapsulation for native clients only. The `slh-dsa` feature uses a
-//! release candidate of the `slh-dsa` crate and must not be enabled in WASM
-//! shipped to users until a stable release exists.
+//! encapsulation for native clients only. The `slh-dsa` feature also builds
+//! for `wasm32-unknown-unknown` without `getrandom` or `rand`. Verifying an
+//! SLH-DSA-SHA2-128s signature takes about a millisecond, but signing takes
+//! roughly 0.75 s natively on a desktop CPU and longer in WASM, so it suits
+//! keys that sign rarely.
+//!
+//! # Audit status
+//!
+//! The `ml-kem`, `ml-dsa` and `slh-dsa` crates this one builds on are final
+//! releases, but each states upstream that it has never been independently
+//! audited. This crate has not been audited either.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

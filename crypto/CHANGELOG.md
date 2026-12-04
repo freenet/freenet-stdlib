@@ -3,7 +3,28 @@
 Every entry says whether output bytes change. A release that changes any
 output byte re-keys every contract and delegate that upgrades to it.
 
-## 0.1.0 (unreleased)
+## 0.1.1 (unreleased)
+
+No output byte changes. The known-answer tests in `tests/kat.rs` pass
+unchanged, including the SLH-DSA vectors.
+
+- `slh-dsa` (feature `slh-dsa`) moves from `=0.2.0-rc.5` to the final
+  `=0.2.0`. Upstream's changes since rc.5: `sha3` replaced by `shake` (used
+  only by the SHAKE parameter sets), `signature` required as `3` instead of
+  `3.0.0-rc.10` (both resolve to 3.0.0), MSRV 1.87, and `Hash` for
+  `Signature` and `VerifyingKey`. The SHA2-128s code path is unchanged.
+- Code hashes: this crate's own code changes only in comments. Any version
+  bump can still change a rebuilt contract's or delegate's WASM (symbol
+  names embed a hash of each crate's version), and with the `slh-dsa`
+  feature the linked `slh-dsa` changes too. So upgrading may re-key a
+  contract or delegate even though every key, signature and verification
+  result is byte-identical.
+- The docs no longer tell you to keep the `slh-dsa` feature out of WASM:
+  that warning was about the release candidate. They now state the audit
+  status of `ml-kem`, `ml-dsa` and `slh-dsa`: none has been independently
+  audited, according to upstream.
+
+## 0.1.0 (2026-12-03)
 
 First release.
 

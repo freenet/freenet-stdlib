@@ -31,14 +31,20 @@ construction and the encodings.
 |---|---|---|
 | `serde` | off | `Serialize`/`Deserialize` for tagged values and sets, as bytes |
 | `getrandom` | off | OS-random key generation and encapsulation. Never enable in a contract or delegate |
-| `slh-dsa` | off | SLH-DSA-SHA2-128s. Uses a release candidate of `slh-dsa`: do not enable in WASM shipped to users until a stable release exists |
+| `slh-dsa` | off | SLH-DSA-SHA2-128s. Builds for WASM without `getrandom`. Verifying takes about 1 ms, but signing takes roughly 0.75 s natively and longer in WASM |
+
+## Audit status
+
+`ml-kem`, `ml-dsa` and `slh-dsa` are final releases, but each states upstream
+that it has never been independently audited. This crate has not been audited
+either.
 
 ## Stability: every output byte is a wire format
 
 A contract or delegate that links this crate gets a new code hash, and so a
 new key, whenever this crate's code or output changes. So:
 
-- `ml-kem` and `ml-dsa` are pinned with `=` in `Cargo.toml`.
+- `ml-kem`, `ml-dsa` and `slh-dsa` are pinned with `=` in `Cargo.toml`.
 - Applications that build contracts or delegates should commit their
   `Cargo.lock`, so that the other dependencies (`ed25519-dalek`,
   `x25519-dalek`, `sha3`, `blake3`) do not move between builds either.

@@ -1,6 +1,6 @@
 [package]
 name = "freenet-crypto"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.87"
 publish = true
@@ -22,15 +22,15 @@ readme = "README.md"
 blake3 = { version = "1.5", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["zeroize"] }
 getrandom = { version = "0.3", default-features = false, optional = true }
-# ml-kem and ml-dsa are pinned exactly: every output byte of this crate is a
-# wire format, and these are young crates. Bump them only in a release that
-# re-runs the known-answer tests.
+# ml-kem, ml-dsa and slh-dsa are pinned exactly: every output byte of this
+# crate is a wire format, and these are young crates. Bump them only in a
+# release that re-runs the known-answer tests.
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["zeroize"] }
 # `hazmat` makes `encapsulate_deterministic` a documented API.
 ml-kem = { version = "=0.3.4", default-features = false, features = ["hazmat", "zeroize"] }
 serde = { version = "1.0.185", default-features = false, features = ["alloc"], optional = true }
 sha3 = { version = "0.12", default-features = false }
-slh-dsa = { version = "=0.2.0-rc.5", default-features = false, features = ["zeroize"], optional = true }
+slh-dsa = { version = "=0.2.0", default-features = false, features = ["zeroize"], optional = true }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8.1", default-features = false, features = ["alloc"] }
 
@@ -45,6 +45,6 @@ default = []
 # contract or delegate.
 getrandom = ["dep:getrandom"]
 serde = ["dep:serde"]
-# SLH-DSA-SHA2-128s. The only RustCrypto release is a release candidate:
-# do NOT enable in WASM shipped to users until a stable `slh-dsa` exists.
+# SLH-DSA-SHA2-128s. Like ml-kem and ml-dsa, slh-dsa says upstream that it
+# has never been independently audited.
 slh-dsa = ["dep:slh-dsa"]
