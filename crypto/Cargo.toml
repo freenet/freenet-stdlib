@@ -45,6 +45,6 @@ default = []
 # contract or delegate.
 getrandom = ["dep:getrandom"]
 serde = ["dep:serde"]
-# SLH-DSA-SHA2-128s. Like ml-kem and ml-dsa, slh-dsa says upstream that it
-# has never been independently audited.
+# SLH-DSA-SHA2-128s. Upstream says slh-dsa has never been independently
+# audited, as it says of ml-kem and ml-dsa.
 slh-dsa = ["dep:slh-dsa"]

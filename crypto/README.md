@@ -31,7 +31,7 @@ construction and the encodings.
 |---|---|---|
 | `serde` | off | `Serialize`/`Deserialize` for tagged values and sets, as bytes |
 | `getrandom` | off | OS-random key generation and encapsulation. Never enable in a contract or delegate |
-| `slh-dsa` | off | SLH-DSA-SHA2-128s. Builds for WASM without `getrandom`. Verifying takes about 1 ms, but signing takes roughly 0.75 s natively and longer in WASM |
+| `slh-dsa` | off | SLH-DSA-SHA2-128s. Builds for WASM without `getrandom`. Verifying is fast (about 1 ms natively), signing is slow (about 0.75 s natively on an x86-64 desktop, slower in WASM, against the node's default 5 s limit per contract or delegate call) |
 
 ## Audit status
 

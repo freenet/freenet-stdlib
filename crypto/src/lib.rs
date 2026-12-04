@@ -34,9 +34,11 @@
 //! instantiate. The `getrandom` feature adds OS-random key generation and
 //! encapsulation for native clients only. The `slh-dsa` feature also builds
 //! for `wasm32-unknown-unknown` without `getrandom` or `rand`. Verifying an
-//! SLH-DSA-SHA2-128s signature takes about a millisecond, but signing takes
-//! roughly 0.75 s natively on a desktop CPU and longer in WASM, so it suits
-//! keys that sign rarely.
+//! SLH-DSA-SHA2-128s signature is fast (about 1 ms in a native release build
+//! on an x86-64 desktop), but signing is slow (about 0.75 s on the same
+//! machine, and slower in WASM). The node stops a contract or delegate call
+//! after 5 s by default, so signing with SLH-DSA in a delegate on a slow or
+//! busy peer can fail.
 //!
 //! # Audit status
 //!
