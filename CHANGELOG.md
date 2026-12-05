@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.3]
+
 ### Fixed
 
 - `ClientError::into_fbs_bytes()` now tags the FlatBuffers `HostResponse` union as `HostResponseType::Error` instead of `HostResponseType::Ok`.
