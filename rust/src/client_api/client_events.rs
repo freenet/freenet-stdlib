@@ -72,7 +72,7 @@ impl ClientError {
         let host_response_offset = FbsHostResponse::create(
             &mut builder,
             &HostResponseArgs {
-                response_type: HostResponseType::Ok,
+                response_type: HostResponseType::Error,
                 response: Some(err_offset.as_union_value()),
             },
         );
@@ -1684,7 +1684,15 @@ impl HostResponse {
                 Ok(builder.finished_data().to_vec())
             }
             HostResponse::Ok => {
-                let ok_offset = FbsOk::create(&mut builder, &OkArgs { msg: None });
+                // `Ok.msg` is declared `(required)` in `host_response.fbs`; passing
+                // `None` panics inside `flatbuffers::FlatBufferBuilder`.
+                let msg_offset = builder.create_string("");
+                let ok_offset = FbsOk::create(
+                    &mut builder,
+                    &OkArgs {
+                        msg: Some(msg_offset),
+                    },
+                );
                 let host_response_offset = FbsHostResponse::create(
                     &mut builder,
                     &HostResponseArgs {
@@ -1695,7 +1703,11 @@ impl HostResponse {
                 finish_host_response_buffer(&mut builder, host_response_offset);
                 Ok(builder.finished_data().to_vec())
             }
-            HostResponse::QueryResponse(_) => unimplemented!(),
+            HostResponse::QueryResponse(_) => {
+                Err(Box::new(ClientError::from(ErrorKind::Unhandled {
+                    cause: "QueryResponse is not supported over flatbuffers encoding".into(),
+                })))
+            }
             HostResponse::StreamChunk {
                 stream_id,
                 index,
@@ -3906,6 +3918,61 @@ mod fbs_decode_hardening {
             "related_to must be the 32 RAW id bytes. Encoding it as base58 text \
              puts ~44 ASCII bytes in a field the TypeScript SDK reads as a raw \
              Uint8Array, and that our own decoder now rejects."
+        );
+    }
+
+    /// `ClientError::into_fbs_bytes()` must tag the `HostResponse` union with
+    /// `HostResponseType::Error` so FlatBuffers clients decode an `Error`
+    /// table instead of misinterpreting the payload as `HostResponseType::Ok`.
+    #[test]
+    fn client_error_into_fbs_bytes_tags_host_response_type_error() {
+        use crate::client_api::{ClientError, ErrorKind, HostResponse};
+        use crate::generated::host_response::{root_as_host_response, HostResponseType};
+
+        let error = ClientError::from(ErrorKind::Unhandled {
+            cause: "delegate execution failed".into(),
+        });
+        let expected_msg = error.to_string();
+
+        let bytes = error.into_fbs_bytes().expect("encoding must succeed");
+        let host = root_as_host_response(&bytes).expect("the encoder must emit a valid buffer");
+
+        assert_eq!(host.response_type(), HostResponseType::Error);
+        assert!(host.response_as_ok().is_none());
+        let err_table = host
+            .response_as_error()
+            .expect("ClientError must decode as Error union variant");
+        assert_eq!(err_table.msg(), expected_msg);
+
+        // Positive control: `HostResponse::Ok` still encodes as `HostResponseType::Ok`.
+        let ok_bytes = HostResponse::Ok
+            .into_fbs_bytes()
+            .expect("Ok encoding must succeed");
+        let ok_host =
+            root_as_host_response(&ok_bytes).expect("Ok encoder must emit a valid buffer");
+        assert_eq!(ok_host.response_type(), HostResponseType::Ok);
+        let ok_table = ok_host
+            .response_as_ok()
+            .expect("HostResponse::Ok must decode as Ok union variant");
+        assert_eq!(ok_table.msg(), "");
+        assert!(ok_host.response_as_error().is_none());
+    }
+
+    /// `HostResponse::QueryResponse` is bincode-only like `StreamHeader` and
+    /// must return an error rather than panicking when asked to encode as
+    /// FlatBuffers.
+    #[test]
+    fn host_response_query_response_into_fbs_returns_err_not_panic() {
+        use crate::client_api::{HostResponse, QueryResponse};
+
+        let response =
+            HostResponse::QueryResponse(QueryResponse::ConnectedPeers { peers: Vec::new() });
+        let err = response
+            .into_fbs_bytes()
+            .expect_err("QueryResponse is not supported over FlatBuffers");
+        assert!(
+            err.to_string().contains("QueryResponse"),
+            "unexpected error: {err}"
         );
     }
 
