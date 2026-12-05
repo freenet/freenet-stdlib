@@ -777,26 +777,37 @@ impl From<ApplicationMessage> for InboundDelegateMsg<'_> {
     }
 }
 
+fn decode_delegate_context(bytes: &[u8]) -> Result<DelegateContext, WsApiError> {
+    if bytes.len() >= DelegateContext::MAX_SIZE {
+        return Err(WsApiError::deserialization(format!(
+            "delegate context exceeds maximum size ({} >= {} bytes)",
+            bytes.len(),
+            DelegateContext::MAX_SIZE,
+        )));
+    }
+    Ok(DelegateContext::new(bytes.to_vec()))
+}
+
 impl<'a> TryFromFbs<&FbsInboundDelegateMsg<'a>> for InboundDelegateMsg<'a> {
     fn try_decode_fbs(msg: &FbsInboundDelegateMsg<'a>) -> Result<Self, WsApiError> {
         match msg.inbound_type() {
             InboundDelegateMsgType::common_ApplicationMessage => {
                 let app_msg = msg.inbound_as_common_application_message().unwrap();
+                let context = decode_delegate_context(app_msg.context().bytes())?;
                 let app_msg = ApplicationMessage {
                     payload: app_msg.payload().bytes().to_vec(),
-                    context: DelegateContext::new(app_msg.context().bytes().to_vec()),
+                    context,
                     processed: app_msg.processed(),
                 };
                 Ok(InboundDelegateMsg::ApplicationMessage(app_msg))
             }
             InboundDelegateMsgType::UserInputResponse => {
                 let user_response = msg.inbound_as_user_input_response().unwrap();
+                let context = decode_delegate_context(user_response.delegate_context().bytes())?;
                 let user_response = UserInputResponse {
                     request_id: user_response.request_id(),
                     response: ClientResponse::new(user_response.response().data().bytes().to_vec()),
-                    context: DelegateContext::new(
-                        user_response.delegate_context().bytes().to_vec(),
-                    ),
+                    context,
                 };
                 Ok(InboundDelegateMsg::UserResponse(user_response))
             }

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `ClientError::into_fbs_bytes()` now tags the FlatBuffers `HostResponse` union as `HostResponseType::Error` instead of `HostResponseType::Ok`.
+- `HostResponse::Ok::into_fbs_bytes()` now supplies the required `Ok.msg` field (`""`) instead of panicking inside `FlatBufferBuilder`.
+- `ContractResponse::SubscribeResponse` now encodes as `ContractResponseType::SubscribeResponse` with its `subscribed` flag instead of falling back to `PutResponse`.
+- `HostResponse::QueryResponse::into_fbs_bytes()` now returns an error instead of panicking with `unimplemented!()`.
+- `InboundDelegateMsg::try_decode_fbs()` now validates `DelegateContext` byte length against `DelegateContext::MAX_SIZE` and returns a deserialization error instead of asserting.
+
 ## [0.12.2]
 
 ### Added

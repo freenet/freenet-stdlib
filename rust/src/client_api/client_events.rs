@@ -34,6 +34,7 @@ use crate::generated::host_response::{
     OutboundDelegateMsgArgs, OutboundDelegateMsgType, PutResponse as FbsPutResponse,
     PutResponseArgs, RequestUserInput as FbsRequestUserInput, RequestUserInputArgs,
     StreamChunk as FbsHostStreamChunk, StreamChunkArgs as FbsHostStreamChunkArgs,
+    SubscribeResponse as FbsSubscribeResponse, SubscribeResponseArgs,
     UpdateNotification as FbsUpdateNotification, UpdateNotificationArgs,
     UpdateResponse as FbsUpdateResponse, UpdateResponseArgs,
 };
@@ -1466,10 +1467,7 @@ impl HostResponse {
                     finish_host_response_buffer(&mut builder, host_response_offset);
                     Ok(builder.finished_data().to_vec())
                 }
-                ContractResponse::SubscribeResponse { key, .. } => {
-                    // SubscribeResponse FBS type not yet in generated code,
-                    // serialize as PutResponse (same shape: just a key) so
-                    // the client receives a valid response instead of a crash.
+                ContractResponse::SubscribeResponse { key, subscribed } => {
                     let instance_data = builder.create_vector(key.as_bytes());
                     let instance_offset = FbsContractInstanceId::create(
                         &mut builder,
@@ -1485,17 +1483,18 @@ impl HostResponse {
                             code,
                         },
                     );
-                    let put_offset = FbsPutResponse::create(
+                    let sub_offset = FbsSubscribeResponse::create(
                         &mut builder,
-                        &PutResponseArgs {
+                        &SubscribeResponseArgs {
                             key: Some(key_offset),
+                            subscribed,
                         },
                     );
                     let contract_response_offset = FbsContractResponse::create(
                         &mut builder,
                         &ContractResponseArgs {
-                            contract_response_type: ContractResponseType::PutResponse,
-                            contract_response: Some(put_offset.as_union_value()),
+                            contract_response_type: ContractResponseType::SubscribeResponse,
+                            contract_response: Some(sub_offset.as_union_value()),
                         },
                     );
                     let host_response_offset = FbsHostResponse::create(
@@ -1704,6 +1703,8 @@ impl HostResponse {
                 Ok(builder.finished_data().to_vec())
             }
             HostResponse::QueryResponse(_) => {
+                // NodeQueries / QueryResponse is bincode-only and has no FlatBuffers
+                // schema representation.
                 Err(Box::new(ClientError::from(ErrorKind::Unhandled {
                     cause: "QueryResponse is not supported over flatbuffers encoding".into(),
                 })))
@@ -3921,30 +3922,307 @@ mod fbs_decode_hardening {
         );
     }
 
-    /// `ClientError::into_fbs_bytes()` must tag the `HostResponse` union with
-    /// `HostResponseType::Error` so FlatBuffers clients decode an `Error`
-    /// table instead of misinterpreting the payload as `HostResponseType::Ok`.
+    /// `ClientError::into_fbs_bytes()` and `WsApiError::into_fbs_bytes()` must
+    /// tag the `HostResponse` union with `HostResponseType::Error` and preserve
+    /// the Display message (including contract keys used by TypeScript error
+    /// correlation).
     #[test]
     fn client_error_into_fbs_bytes_tags_host_response_type_error() {
-        use crate::client_api::{ClientError, ErrorKind, HostResponse};
+        use crate::client_api::{ClientError, ContractError, ErrorKind, RequestError, WsApiError};
+        use crate::contract_interface::ContractKey;
         use crate::generated::host_response::{root_as_host_response, HostResponseType};
 
-        let error = ClientError::from(ErrorKind::Unhandled {
+        let unhandled = ClientError::from(ErrorKind::Unhandled {
             cause: "delegate execution failed".into(),
         });
-        let expected_msg = error.to_string();
-
-        let bytes = error.into_fbs_bytes().expect("encoding must succeed");
+        let expected_unhandled = unhandled.to_string();
+        let bytes = unhandled.into_fbs_bytes().expect("encoding must succeed");
         let host = root_as_host_response(&bytes).expect("the encoder must emit a valid buffer");
-
         assert_eq!(host.response_type(), HostResponseType::Error);
         assert!(host.response_as_ok().is_none());
         let err_table = host
             .response_as_error()
             .expect("ClientError must decode as Error union variant");
-        assert_eq!(err_table.msg(), expected_msg);
+        assert_eq!(err_table.msg(), expected_unhandled);
 
-        // Positive control: `HostResponse::Ok` still encodes as `HostResponseType::Ok`.
+        // ContractError Display includes the base58 instance ID used by TS `rejectForError`.
+        let key = ContractKey::from_params_and_code(
+            crate::parameters::Parameters::from(vec![1u8, 2]),
+            crate::contract_interface::ContractCode::from(vec![0u8; 8]),
+        );
+        let contract_err = ClientError::from(ErrorKind::RequestError(RequestError::ContractError(
+            ContractError::Get {
+                key,
+                cause: "not found".into(),
+            },
+        )));
+        let expected_contract_err = contract_err.to_string();
+        let contract_bytes = contract_err
+            .into_fbs_bytes()
+            .expect("ContractError encoding must succeed");
+        let contract_host = root_as_host_response(&contract_bytes)
+            .expect("ContractError encoder must emit a valid buffer");
+        assert_eq!(contract_host.response_type(), HostResponseType::Error);
+        let contract_err_table = contract_host
+            .response_as_error()
+            .expect("ContractError must decode as Error union variant");
+        assert_eq!(contract_err_table.msg(), expected_contract_err);
+        assert!(contract_err_table.msg().contains(&key.id().to_string()));
+
+        // `WsApiError::into_fbs_bytes()` must emit the same `HostResponseType::Error` shape.
+        let ws_err = WsApiError::deserialization("malformed frame".into());
+        let expected_ws_err = ws_err.to_string();
+        let ws_bytes = ws_err.into_fbs_bytes();
+        let ws_host =
+            root_as_host_response(&ws_bytes).expect("WsApiError must emit a valid buffer");
+        assert_eq!(ws_host.response_type(), HostResponseType::Error);
+        assert_eq!(
+            ws_host
+                .response_as_error()
+                .expect("WsApiError must decode as Error union variant")
+                .msg(),
+            expected_ws_err
+        );
+    }
+
+    /// Every `HostResponse` and `ContractResponse` variant supported over
+    /// FlatBuffers must emit a verifier-valid buffer with the matching union
+    /// discriminant and fields, and unsupported bincode-only variants must
+    /// return `Err(ClientError)` rather than panicking.
+    #[test]
+    fn host_response_all_variants_encode_with_matching_union_tags() {
+        use crate::client_api::{
+            ClientError, ContractResponse, ErrorKind, HostResponse, QueryResponse, StreamContent,
+        };
+        use crate::contract_interface::{
+            ContractCode, ContractInstanceId, ContractKey, State, StateDelta, StateSummary,
+            WrappedContract, WrappedState,
+        };
+        use crate::delegate_interface::{
+            ApplicationMessage, ClientResponse, DelegateContext, DelegateKey, NotificationMessage,
+            OutboundDelegateMsg, UserInputRequest,
+        };
+        use crate::generated::common::UpdateDataType;
+        use crate::generated::host_response::{
+            root_as_host_response, ContractResponseType, HostResponseType, OutboundDelegateMsgType,
+        };
+        use crate::parameters::Parameters;
+        use crate::versioning::{ContractContainer, ContractWasmAPIVersion};
+        use std::sync::Arc;
+
+        let params = Parameters::from(vec![1u8, 2]);
+        let code = ContractCode::from(vec![3u8; 8]);
+        let key = ContractKey::from_params_and_code(params.clone(), code.clone());
+        let related = ContractInstanceId::new(INSTANCE);
+
+        // PutResponse
+        let put_bytes = HostResponse::ContractResponse(ContractResponse::PutResponse { key })
+            .into_fbs_bytes()
+            .expect("PutResponse encodes");
+        let put_host = root_as_host_response(&put_bytes).expect("PutResponse verifies");
+        assert_eq!(put_host.response_type(), HostResponseType::ContractResponse);
+        let put_cr = put_host.response_as_contract_response().unwrap();
+        assert_eq!(
+            put_cr.contract_response_type(),
+            ContractResponseType::PutResponse
+        );
+        assert_eq!(
+            put_cr
+                .contract_response_as_put_response()
+                .unwrap()
+                .key()
+                .instance()
+                .data()
+                .bytes(),
+            key.as_bytes()
+        );
+
+        // UpdateResponse
+        let upd_bytes = HostResponse::ContractResponse(ContractResponse::UpdateResponse {
+            key,
+            summary: StateSummary::from(vec![7u8, 8]),
+        })
+        .into_fbs_bytes()
+        .expect("UpdateResponse encodes");
+        let upd_host = root_as_host_response(&upd_bytes).expect("UpdateResponse verifies");
+        let upd_cr = upd_host.response_as_contract_response().unwrap();
+        assert_eq!(
+            upd_cr.contract_response_type(),
+            ContractResponseType::UpdateResponse
+        );
+        assert_eq!(
+            upd_cr
+                .contract_response_as_update_response()
+                .unwrap()
+                .summary()
+                .bytes(),
+            &[7u8, 8]
+        );
+
+        // GetResponse (both without and with contract)
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(code),
+            params,
+        )));
+        for with_contract in [false, true] {
+            let get_bytes = HostResponse::ContractResponse(ContractResponse::GetResponse {
+                key,
+                contract: with_contract.then(|| contract.clone()),
+                state: WrappedState::new(vec![9u8; 4]),
+            })
+            .into_fbs_bytes()
+            .expect("GetResponse encodes");
+            let get_host = root_as_host_response(&get_bytes).expect("GetResponse verifies");
+            let get_cr = get_host.response_as_contract_response().unwrap();
+            assert_eq!(
+                get_cr.contract_response_type(),
+                ContractResponseType::GetResponse
+            );
+            let get_resp = get_cr.contract_response_as_get_response().unwrap();
+            assert_eq!(get_resp.contract().is_some(), with_contract);
+            assert_eq!(get_resp.state().bytes(), &[9u8; 4]);
+        }
+
+        // UpdateNotification (all 6 UpdateData variants)
+        let update_cases = [
+            (
+                UpdateData::State(State::from(vec![1u8])),
+                UpdateDataType::StateUpdate,
+            ),
+            (
+                UpdateData::Delta(StateDelta::from(vec![2u8])),
+                UpdateDataType::DeltaUpdate,
+            ),
+            (
+                UpdateData::StateAndDelta {
+                    state: State::from(vec![1u8]),
+                    delta: StateDelta::from(vec![2u8]),
+                },
+                UpdateDataType::StateAndDeltaUpdate,
+            ),
+            (
+                UpdateData::RelatedState {
+                    related_to: related,
+                    state: State::from(vec![1u8]),
+                },
+                UpdateDataType::RelatedStateUpdate,
+            ),
+            (
+                UpdateData::RelatedDelta {
+                    related_to: related,
+                    delta: StateDelta::from(vec![2u8]),
+                },
+                UpdateDataType::RelatedDeltaUpdate,
+            ),
+            (
+                UpdateData::RelatedStateAndDelta {
+                    related_to: related,
+                    state: State::from(vec![1u8]),
+                    delta: StateDelta::from(vec![2u8]),
+                },
+                UpdateDataType::RelatedStateAndDeltaUpdate,
+            ),
+        ];
+        for (update, expected_type) in update_cases {
+            let bytes = HostResponse::ContractResponse(ContractResponse::UpdateNotification {
+                key,
+                update,
+            })
+            .into_fbs_bytes()
+            .expect("UpdateNotification encodes");
+            let host = root_as_host_response(&bytes).expect("UpdateNotification verifies");
+            let cr = host.response_as_contract_response().unwrap();
+            assert_eq!(
+                cr.contract_response_type(),
+                ContractResponseType::UpdateNotification
+            );
+            let notif = cr.contract_response_as_update_notification().unwrap();
+            assert_eq!(notif.update().update_data_type(), expected_type);
+        }
+
+        // SubscribeResponse (both subscribed = true and subscribed = false)
+        for subscribed in [true, false] {
+            let sub_bytes = HostResponse::ContractResponse(ContractResponse::SubscribeResponse {
+                key,
+                subscribed,
+            })
+            .into_fbs_bytes()
+            .expect("SubscribeResponse encodes");
+            let sub_host = root_as_host_response(&sub_bytes).expect("SubscribeResponse verifies");
+            assert_eq!(sub_host.response_type(), HostResponseType::ContractResponse);
+            let sub_cr = sub_host.response_as_contract_response().unwrap();
+            assert_eq!(
+                sub_cr.contract_response_type(),
+                ContractResponseType::SubscribeResponse
+            );
+            let sub_resp = sub_cr
+                .contract_response_as_subscribe_response()
+                .expect("SubscribeResponse must decode as SubscribeResponse union variant");
+            assert_eq!(sub_resp.key().instance().data().bytes(), key.as_bytes());
+            assert_eq!(sub_resp.subscribed(), subscribed);
+        }
+
+        // NotFound
+        let nf_bytes = HostResponse::ContractResponse(ContractResponse::NotFound {
+            instance_id: *key.id(),
+        })
+        .into_fbs_bytes()
+        .expect("NotFound encodes");
+        let nf_host = root_as_host_response(&nf_bytes).expect("NotFound verifies");
+        let nf_cr = nf_host.response_as_contract_response().unwrap();
+        assert_eq!(
+            nf_cr.contract_response_type(),
+            ContractResponseType::NotFound
+        );
+        assert_eq!(
+            nf_cr
+                .contract_response_as_not_found()
+                .unwrap()
+                .instance_id()
+                .data()
+                .bytes(),
+            key.as_bytes()
+        );
+
+        // DelegateResponse
+        let dkey = DelegateKey::new([0x22; 32], crate::code_hash::CodeHash::new([0x33; 32]));
+        let del_bytes = HostResponse::DelegateResponse {
+            key: dkey,
+            values: vec![
+                OutboundDelegateMsg::ApplicationMessage(ApplicationMessage {
+                    payload: vec![1, 2, 3],
+                    context: DelegateContext::new(vec![4, 5]),
+                    processed: true,
+                }),
+                OutboundDelegateMsg::RequestUserInput(UserInputRequest {
+                    request_id: 7,
+                    message: NotificationMessage::try_from(&serde_json::json!({"msg": "confirm"}))
+                        .unwrap(),
+                    responses: vec![ClientResponse::new(vec![7])],
+                }),
+                OutboundDelegateMsg::ContextUpdated(DelegateContext::new(vec![8, 9])),
+            ],
+        }
+        .into_fbs_bytes()
+        .expect("DelegateResponse encodes");
+        let del_host = root_as_host_response(&del_bytes).expect("DelegateResponse verifies");
+        assert_eq!(del_host.response_type(), HostResponseType::DelegateResponse);
+        let del_resp = del_host.response_as_delegate_response().unwrap();
+        assert_eq!(del_resp.values().len(), 3);
+        assert_eq!(
+            del_resp.values().get(0).inbound_type(),
+            OutboundDelegateMsgType::common_ApplicationMessage
+        );
+        assert_eq!(
+            del_resp.values().get(1).inbound_type(),
+            OutboundDelegateMsgType::RequestUserInput
+        );
+        assert_eq!(
+            del_resp.values().get(2).inbound_type(),
+            OutboundDelegateMsgType::ContextUpdated
+        );
+
+        // HostResponse::Ok (previously panicked on missing required `Ok.msg`)
         let ok_bytes = HostResponse::Ok
             .into_fbs_bytes()
             .expect("Ok encoding must succeed");
@@ -3956,24 +4234,148 @@ mod fbs_decode_hardening {
             .expect("HostResponse::Ok must decode as Ok union variant");
         assert_eq!(ok_table.msg(), "");
         assert!(ok_host.response_as_error().is_none());
+
+        // StreamChunk
+        let chunk_bytes = HostResponse::StreamChunk {
+            stream_id: 42,
+            index: 1,
+            total: 3,
+            data: vec![0xAB; 5].into(),
+        }
+        .into_fbs_bytes()
+        .expect("StreamChunk encodes");
+        let chunk_host = root_as_host_response(&chunk_bytes).expect("StreamChunk verifies");
+        assert_eq!(chunk_host.response_type(), HostResponseType::StreamChunk);
+        let chunk = chunk_host.response_as_stream_chunk().unwrap();
+        assert_eq!(chunk.stream_id(), 42);
+        assert_eq!(chunk.index(), 1);
+        assert_eq!(chunk.total(), 3);
+        assert_eq!(chunk.data().bytes(), &[0xAB; 5]);
+
+        // StreamHeader and QueryResponse (bincode-only -> Err, never panic)
+        let stream_header_err = HostResponse::StreamHeader {
+            stream_id: 1,
+            total_bytes: 100,
+            content: StreamContent::Raw,
+        }
+        .into_fbs_bytes()
+        .expect_err("StreamHeader is not supported over FlatBuffers");
+        assert!(matches!(
+            stream_header_err.kind(),
+            ErrorKind::Unhandled { .. }
+        ));
+
+        let query_err: Box<ClientError> =
+            HostResponse::QueryResponse(QueryResponse::ConnectedPeers { peers: Vec::new() })
+                .into_fbs_bytes()
+                .expect_err("QueryResponse is not supported over FlatBuffers");
+        assert!(matches!(query_err.kind(), ErrorKind::Unhandled { .. }));
+        assert!(
+            query_err.to_string().contains("QueryResponse"),
+            "unexpected error: {query_err}"
+        );
+        // Forwarding the returned ClientError over FlatBuffers must also succeed as Error.
+        let query_err_bytes = query_err
+            .into_fbs_bytes()
+            .expect("returned ClientError must encode");
+        let query_err_host =
+            root_as_host_response(&query_err_bytes).expect("returned ClientError must verify");
+        assert_eq!(query_err_host.response_type(), HostResponseType::Error);
     }
 
-    /// `HostResponse::QueryResponse` is bincode-only like `StreamHeader` and
-    /// must return an error rather than panicking when asked to encode as
-    /// FlatBuffers.
+    /// `InboundDelegateMsg::try_decode_fbs` must reject oversized
+    /// `DelegateContext` payloads (`>= DelegateContext::MAX_SIZE`) with a
+    /// clean deserialization error instead of panicking inside
+    /// `DelegateContext::new`.
     #[test]
-    fn host_response_query_response_into_fbs_returns_err_not_panic() {
-        use crate::client_api::{HostResponse, QueryResponse};
+    fn inbound_delegate_msg_oversized_context_is_rejected_not_panicking() {
+        use crate::client_api::TryFromFbs;
+        use crate::delegate_interface::{DelegateContext, InboundDelegateMsg};
+        use crate::generated::client_request::{
+            ClientResponse as FbsClientResponse, ClientResponseArgs,
+            InboundDelegateMsg as FbsInboundDelegateMsg, InboundDelegateMsgArgs,
+            InboundDelegateMsgType, UserInputResponse as FbsUserInputResponse,
+            UserInputResponseArgs,
+        };
+        use crate::generated::common::{
+            ApplicationMessage as FbsApplicationMessage, ApplicationMessageArgs,
+        };
 
-        let response =
-            HostResponse::QueryResponse(QueryResponse::ConnectedPeers { peers: Vec::new() });
-        let err = response
-            .into_fbs_bytes()
-            .expect_err("QueryResponse is not supported over FlatBuffers");
+        let build_app = |ctx_len: usize| {
+            let mut b = Builder::new();
+            let payload = b.create_vector(&[1u8]);
+            let context = b.create_vector(&vec![0u8; ctx_len]);
+            let app = FbsApplicationMessage::create(
+                &mut b,
+                &ApplicationMessageArgs {
+                    payload: Some(payload),
+                    context: Some(context),
+                    processed: false,
+                },
+            );
+            let msg = FbsInboundDelegateMsg::create(
+                &mut b,
+                &InboundDelegateMsgArgs {
+                    inbound_type: InboundDelegateMsgType::common_ApplicationMessage,
+                    inbound: Some(app.as_union_value()),
+                },
+            );
+            b.finish_minimal(msg);
+            b.finished_data().to_vec()
+        };
+
+        let build_user_input = |ctx_len: usize| {
+            let mut b = Builder::new();
+            let resp_data = b.create_vector(&[1u8]);
+            let resp = FbsClientResponse::create(
+                &mut b,
+                &ClientResponseArgs {
+                    data: Some(resp_data),
+                },
+            );
+            let context = b.create_vector(&vec![0u8; ctx_len]);
+            let ui = FbsUserInputResponse::create(
+                &mut b,
+                &UserInputResponseArgs {
+                    request_id: 1,
+                    response: Some(resp),
+                    delegate_context: Some(context),
+                },
+            );
+            let msg = FbsInboundDelegateMsg::create(
+                &mut b,
+                &InboundDelegateMsgArgs {
+                    inbound_type: InboundDelegateMsgType::UserInputResponse,
+                    inbound: Some(ui.as_union_value()),
+                },
+            );
+            b.finish_minimal(msg);
+            b.finished_data().to_vec()
+        };
+
+        // At MAX_SIZE: rejected cleanly on both arms.
+        let app_over = build_app(DelegateContext::MAX_SIZE);
+        let app_fbs = flatbuffers::root::<FbsInboundDelegateMsg>(&app_over).expect("valid fbs");
         assert!(
-            err.to_string().contains("QueryResponse"),
-            "unexpected error: {err}"
+            InboundDelegateMsg::try_decode_fbs(&app_fbs).is_err(),
+            "ApplicationMessage with MAX_SIZE context must return Err"
         );
+
+        let ui_over = build_user_input(DelegateContext::MAX_SIZE);
+        let ui_fbs = flatbuffers::root::<FbsInboundDelegateMsg>(&ui_over).expect("valid fbs");
+        assert!(
+            InboundDelegateMsg::try_decode_fbs(&ui_fbs).is_err(),
+            "UserInputResponse with MAX_SIZE context must return Err"
+        );
+
+        // At MAX_SIZE - 1: still accepted on both arms.
+        let app_ok = build_app(DelegateContext::MAX_SIZE - 1);
+        let app_ok_fbs = flatbuffers::root::<FbsInboundDelegateMsg>(&app_ok).expect("valid fbs");
+        assert!(InboundDelegateMsg::try_decode_fbs(&app_ok_fbs).is_ok());
+
+        let ui_ok = build_user_input(DelegateContext::MAX_SIZE - 1);
+        let ui_ok_fbs = flatbuffers::root::<FbsInboundDelegateMsg>(&ui_ok).expect("valid fbs");
+        assert!(InboundDelegateMsg::try_decode_fbs(&ui_ok_fbs).is_ok());
     }
 
     /// `SecretsId::try_decode_fbs` has no production caller today, so it is
