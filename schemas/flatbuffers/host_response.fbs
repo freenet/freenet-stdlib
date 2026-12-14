@@ -30,13 +30,21 @@ table SubscribeResponse {
   subscribed: bool;
 }
 
+// Sent only in reply to an Unsubscribe request.
+table UnsubscribeResponse {
+  instance_id: common.ContractInstanceId(required);
+  was_subscribed: bool;
+}
+
+// Append only: a member's position is its wire discriminant.
 union ContractResponseType {
   GetResponse,
   PutResponse,
   UpdateNotification,
   UpdateResponse,
   NotFound,
-  SubscribeResponse
+  SubscribeResponse,
+  UnsubscribeResponse
 }
 
 table ContractResponse {

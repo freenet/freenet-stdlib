@@ -33,6 +33,7 @@ import {
   RelatedContractsT,
   SubscribeT,
   UnregisterDelegateT,
+  UnsubscribeT,
   UpdateT,
   UserInputResponseT,
   WasmDelegateV1T,
@@ -59,6 +60,7 @@ import {
   RequestUserInputT,
   StreamChunkT,
   SubscribeResponseT,
+  UnsubscribeResponseT,
 } from "./host-response";
 import {
   ApplicationMessageT,
@@ -352,6 +354,18 @@ export class SubscribeRequest extends SubscribeT {
 }
 
 /**
+ * Representation of the client unsubscribe request operation: stop receiving
+ * update notifications for one contract this client subscribed to.
+ * @public
+ */
+export class UnsubscribeRequest extends UnsubscribeT {
+  constructor(key: ContractKey | null = null) {
+    const contract_key = key?.get_contract_key();
+    super(contract_key);
+  }
+}
+
+/**
  * Representation of the client disconnect request operation
  * @public
  */
@@ -605,6 +619,14 @@ export interface ResponseHandler {
    */
   onSubscribeResponse?: (key: ContractKey, subscribed: boolean) => void;
   /**
+   * Contract `Unsubscribe` confirmation handler. `wasSubscribed` is false when
+   * the client was not subscribed to the contract, which is not an error.
+   */
+  onUnsubscribeResponse?: (
+    instanceId: ContractInstanceId,
+    wasSubscribed: boolean
+  ) => void;
+  /**
    * `Delegate` response handler
    * @param response
    */
@@ -773,6 +795,7 @@ export class FreenetWsApi {
   private readonly pendingPuts: PendingRequest<PutResponse>[] = [];
   private readonly pendingUpdates: PendingRequest<UpdateResponse>[] = [];
   private readonly pendingSubscribes: PendingRequest<void>[] = [];
+  private readonly pendingUnsubscribes: PendingRequest<boolean>[] = [];
   /**
    * Whether the lone-put fall-back in {@link takeMatching} may still fire.
    *
@@ -934,6 +957,19 @@ export class FreenetWsApi {
               );
             }
             break;
+          case ContractResponseType.UnsubscribeResponse:
+            const unsub_resp = host_resp.contractResponse as UnsubscribeResponseT;
+            const unsub_id = new Uint8Array(unsub_resp.instanceId?.data ?? []);
+            this.responseHandler.onUnsubscribeResponse?.(
+              unsub_id,
+              unsub_resp.wasSubscribed
+            );
+            this.resolveMatching(
+              this.pendingUnsubscribes,
+              encodeInstanceId(unsub_id),
+              unsub_resp.wasSubscribed
+            );
+            break;
           default:
             const cause = "Contract response type not implemented";
             console.log(cause);
@@ -1061,6 +1097,7 @@ export class FreenetWsApi {
       this.pendingPuts,
       this.pendingUpdates,
       this.pendingSubscribes,
+      this.pendingUnsubscribes,
     ];
   }
 
@@ -1297,6 +1334,31 @@ export class FreenetWsApi {
     return this.awaitResponse(
       this.pendingSubscribes,
       instanceIdOf(subscribe.key)
+    );
+  }
+
+  /**
+   * Drops this connection's subscription to one contract and waits for the
+   * host to confirm it.
+   *
+   * Update notifications for the contract stop, and the subscription no longer
+   * counts toward the node's per-client subscription limit. Resolves with
+   * whether the connection was subscribed; unsubscribing from a contract it is
+   * not subscribed to resolves with `false` rather than rejecting. Rejects if
+   * the host reports an error naming the contract (including a node too old to
+   * support unsubscribe), closes the connection, or does not answer within
+   * REQUEST_TIMEOUT_MS.
+   *
+   * @param unsubscribe - The `UnsubscribeRequest` object
+   */
+  async unsubscribe(unsubscribe: UnsubscribeRequest): Promise<boolean> {
+    this.sendRequest(new ClientRequestT(
+      ClientRequestType.ContractRequest,
+      new ContractRequestT(ContractRequestType.Unsubscribe, unsubscribe)
+    ));
+    return this.awaitResponse(
+      this.pendingUnsubscribes,
+      instanceIdOf(unsubscribe.key)
     );
   }
 

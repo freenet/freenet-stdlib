@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Added — per-contract client unsubscribe
+
+- `ContractRequest::Unsubscribe { key }` drops the sending client's own
+  subscription to one contract: its update notifications stop and its slot
+  toward the node's per-client subscription limit is released, without closing
+  the connection. Other subscribers to the contract are unaffected. Answered
+  with the new `ContractResponse::UnsubscribeResponse { instance_id,
+  was_subscribed }`; unsubscribing from a contract the client is not subscribed
+  to is not an error (`was_subscribed: false`).
+- Appended last in both enums (bincode tag 4 and 6) and in the flatbuffers
+  unions (`ContractRequestType::Unsubscribe` = 5,
+  `ContractResponseType::UnsubscribeResponse` = 7), so no existing tag moves.
+  A node older than this cannot decode the request and replies with an error;
+  a client that must also work with such nodes can fall back to closing its
+  connection. The node sends the response only in reply to the request, so it
+  never reaches a client that does not know it.
+- TypeScript: regenerated bindings (`Unsubscribe`, `UnsubscribeResponse`).
+
 ## [0.12.3]
 
 ### Fixed

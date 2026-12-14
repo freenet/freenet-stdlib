@@ -27,6 +27,7 @@ export { RelatedContracts, RelatedContractsT } from './client-request/related-co
 export { StreamChunk, StreamChunkT } from './client-request/stream-chunk.js';
 export { Subscribe, SubscribeT } from './client-request/subscribe.js';
 export { UnregisterDelegate, UnregisterDelegateT } from './client-request/unregister-delegate.js';
+export { Unsubscribe, UnsubscribeT } from './client-request/unsubscribe.js';
 export { Update, UpdateT } from './client-request/update.js';
 export { UserInputResponse, UserInputResponseT } from './client-request/user-input-response.js';
 export { WasmDelegateV1, WasmDelegateV1T } from './client-request/wasm-delegate-v1.js';

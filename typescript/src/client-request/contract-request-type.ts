@@ -5,6 +5,7 @@
 import { Get, GetT } from '../client-request/get.js';
 import { Put, PutT } from '../client-request/put.js';
 import { Subscribe, SubscribeT } from '../client-request/subscribe.js';
+import { Unsubscribe, UnsubscribeT } from '../client-request/unsubscribe.js';
 import { Update, UpdateT } from '../client-request/update.js';
 
 
@@ -13,34 +14,37 @@ export enum ContractRequestType {
   Put = 1,
   Update = 2,
   Get = 3,
-  Subscribe = 4
+  Subscribe = 4,
+  Unsubscribe = 5
 }
 
 export function unionToContractRequestType(
   type: ContractRequestType,
-  accessor: (obj:Get|Put|Subscribe|Update) => Get|Put|Subscribe|Update|null
-): Get|Put|Subscribe|Update|null {
+  accessor: (obj:Get|Put|Subscribe|Unsubscribe|Update) => Get|Put|Subscribe|Unsubscribe|Update|null
+): Get|Put|Subscribe|Unsubscribe|Update|null {
   switch(ContractRequestType[type]) {
     case 'NONE': return null; 
     case 'Put': return accessor(new Put())! as Put;
     case 'Update': return accessor(new Update())! as Update;
     case 'Get': return accessor(new Get())! as Get;
     case 'Subscribe': return accessor(new Subscribe())! as Subscribe;
+    case 'Unsubscribe': return accessor(new Unsubscribe())! as Unsubscribe;
     default: return null;
   }
 }
 
 export function unionListToContractRequestType(
   type: ContractRequestType, 
-  accessor: (index: number, obj:Get|Put|Subscribe|Update) => Get|Put|Subscribe|Update|null, 
+  accessor: (index: number, obj:Get|Put|Subscribe|Unsubscribe|Update) => Get|Put|Subscribe|Unsubscribe|Update|null, 
   index: number
-): Get|Put|Subscribe|Update|null {
+): Get|Put|Subscribe|Unsubscribe|Update|null {
   switch(ContractRequestType[type]) {
     case 'NONE': return null; 
     case 'Put': return accessor(index, new Put())! as Put;
     case 'Update': return accessor(index, new Update())! as Update;
     case 'Get': return accessor(index, new Get())! as Get;
     case 'Subscribe': return accessor(index, new Subscribe())! as Subscribe;
+    case 'Unsubscribe': return accessor(index, new Unsubscribe())! as Unsubscribe;
     default: return null;
   }
 }

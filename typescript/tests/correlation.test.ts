@@ -25,6 +25,7 @@ import {
   UpdateResponseT,
   NotFoundT,
   SubscribeResponseT,
+  UnsubscribeResponseT,
   ErrorT,
 } from "../src/host-response";
 import {
@@ -39,6 +40,7 @@ import {
   ResponseHandler,
   StateUpdate,
   SubscribeRequest,
+  UnsubscribeRequest,
   UpdateData,
   UpdateRequest,
   WasmContractV1,
@@ -71,6 +73,7 @@ function contractResponse(
     | UpdateResponseT
     | NotFoundT
     | SubscribeResponseT
+    | UnsubscribeResponseT
 ): ArrayBuffer {
   const contractResp = new ContractResponseT(type, response);
   const hostResp = new HostResponseT(
@@ -110,6 +113,19 @@ function subscribeResponseFor(
   return contractResponse(
     ContractResponseType.SubscribeResponse,
     new SubscribeResponseT(keyT(instance), subscribed)
+  );
+}
+
+function unsubscribeResponseFor(
+  instance: Uint8Array,
+  wasSubscribed: boolean
+): ArrayBuffer {
+  return contractResponse(
+    ContractResponseType.UnsubscribeResponse,
+    new UnsubscribeResponseT(
+      new ContractInstanceIdT(Array.from(instance)),
+      wasSubscribed
+    )
   );
 }
 
@@ -436,6 +452,36 @@ describe("request/response correlation", () => {
 
     await expect(subA).resolves.toBeUndefined();
     expect(await subB).toBeInstanceOf(Error);
+  });
+
+  test("unsubscribe() resolves with was_subscribed, matched by contract", async () => {
+    await connect();
+
+    const unsubA = api.unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_A)));
+    const unsubB = api.unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_B)));
+    expect(await statusOf(unsubA)).toEqual("pending");
+
+    // B answers first, and was not subscribed: still a success.
+    send(unsubscribeResponseFor(KEY_B, false));
+    expect(await statusOf(unsubA)).toEqual("pending");
+    await expect(unsubB).resolves.toBe(false);
+
+    send(unsubscribeResponseFor(KEY_A, true));
+    await expect(unsubA).resolves.toBe(true);
+  });
+
+  test("unsubscribe() rejects on an error naming its contract", async () => {
+    await connect();
+
+    const unsub = api
+      .unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_A)))
+      .catch((e: Error) => e);
+    const getB = api.get(new GetRequest(new ContractKey(KEY_B), false));
+
+    send(errorResponse(`unsupported contract operation for contract ${ENCODED_A}`));
+
+    expect(await unsub).toBeInstanceOf(Error);
+    expect(await statusOf(getB)).toEqual("pending");
   });
 
   test("an error naming one contract does not reject requests for others", async () => {

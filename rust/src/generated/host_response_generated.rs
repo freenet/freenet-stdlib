@@ -28,13 +28,13 @@ pub mod host_response {
         since = "2.0.0",
         note = "Use associated constants instead. This will no longer be generated in 2021."
     )]
-    pub const ENUM_MAX_CONTRACT_RESPONSE_TYPE: u8 = 6;
+    pub const ENUM_MAX_CONTRACT_RESPONSE_TYPE: u8 = 7;
     #[deprecated(
         since = "2.0.0",
         note = "Use associated constants instead. This will no longer be generated in 2021."
     )]
     #[allow(non_camel_case_types)]
-    pub const ENUM_VALUES_CONTRACT_RESPONSE_TYPE: [ContractResponseType; 7] = [
+    pub const ENUM_VALUES_CONTRACT_RESPONSE_TYPE: [ContractResponseType; 8] = [
         ContractResponseType::NONE,
         ContractResponseType::GetResponse,
         ContractResponseType::PutResponse,
@@ -42,6 +42,7 @@ pub mod host_response {
         ContractResponseType::UpdateResponse,
         ContractResponseType::NotFound,
         ContractResponseType::SubscribeResponse,
+        ContractResponseType::UnsubscribeResponse,
     ];
 
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -56,9 +57,10 @@ pub mod host_response {
         pub const UpdateResponse: Self = Self(4);
         pub const NotFound: Self = Self(5);
         pub const SubscribeResponse: Self = Self(6);
+        pub const UnsubscribeResponse: Self = Self(7);
 
         pub const ENUM_MIN: u8 = 0;
-        pub const ENUM_MAX: u8 = 6;
+        pub const ENUM_MAX: u8 = 7;
         pub const ENUM_VALUES: &'static [Self] = &[
             Self::NONE,
             Self::GetResponse,
@@ -67,6 +69,7 @@ pub mod host_response {
             Self::UpdateResponse,
             Self::NotFound,
             Self::SubscribeResponse,
+            Self::UnsubscribeResponse,
         ];
         /// Returns the variant's name or "" if unknown.
         pub fn variant_name(self) -> Option<&'static str> {
@@ -78,6 +81,7 @@ pub mod host_response {
                 Self::UpdateResponse => Some("UpdateResponse"),
                 Self::NotFound => Some("NotFound"),
                 Self::SubscribeResponse => Some("SubscribeResponse"),
+                Self::UnsubscribeResponse => Some("UnsubscribeResponse"),
                 _ => None,
             }
         }
@@ -1270,6 +1274,159 @@ pub mod host_response {
             ds.finish()
         }
     }
+    pub enum UnsubscribeResponseOffset {}
+    #[derive(Copy, Clone, PartialEq)]
+
+    pub struct UnsubscribeResponse<'a> {
+        pub _tab: flatbuffers::Table<'a>,
+    }
+
+    impl<'a> flatbuffers::Follow<'a> for UnsubscribeResponse<'a> {
+        type Inner = UnsubscribeResponse<'a>;
+        #[inline]
+        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+            Self {
+                _tab: flatbuffers::Table::new(buf, loc),
+            }
+        }
+    }
+
+    impl<'a> UnsubscribeResponse<'a> {
+        pub const VT_INSTANCE_ID: flatbuffers::VOffsetT = 4;
+        pub const VT_WAS_SUBSCRIBED: flatbuffers::VOffsetT = 6;
+
+        #[inline]
+        pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
+            UnsubscribeResponse { _tab: table }
+        }
+        #[allow(unused_mut)]
+        pub fn create<
+            'bldr: 'args,
+            'args: 'mut_bldr,
+            'mut_bldr,
+            A: flatbuffers::Allocator + 'bldr,
+        >(
+            _fbb: &'mut_bldr mut flatbuffers::FlatBufferBuilder<'bldr, A>,
+            args: &'args UnsubscribeResponseArgs<'args>,
+        ) -> flatbuffers::WIPOffset<UnsubscribeResponse<'bldr>> {
+            let mut builder = UnsubscribeResponseBuilder::new(_fbb);
+            if let Some(x) = args.instance_id {
+                builder.add_instance_id(x);
+            }
+            builder.add_was_subscribed(args.was_subscribed);
+            builder.finish()
+        }
+
+        #[inline]
+        pub fn instance_id(&self) -> super::common::ContractInstanceId<'a> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<flatbuffers::ForwardsUOffset<super::common::ContractInstanceId>>(
+                        UnsubscribeResponse::VT_INSTANCE_ID,
+                        None,
+                    )
+                    .unwrap()
+            }
+        }
+        #[inline]
+        pub fn was_subscribed(&self) -> bool {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<bool>(UnsubscribeResponse::VT_WAS_SUBSCRIBED, Some(false))
+                    .unwrap()
+            }
+        }
+    }
+
+    impl flatbuffers::Verifiable for UnsubscribeResponse<'_> {
+        #[inline]
+        fn run_verifier(
+            v: &mut flatbuffers::Verifier,
+            pos: usize,
+        ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+            use self::flatbuffers::Verifiable;
+            v.visit_table(pos)?
+                .visit_field::<flatbuffers::ForwardsUOffset<super::common::ContractInstanceId>>(
+                    "instance_id",
+                    Self::VT_INSTANCE_ID,
+                    true,
+                )?
+                .visit_field::<bool>("was_subscribed", Self::VT_WAS_SUBSCRIBED, false)?
+                .finish();
+            Ok(())
+        }
+    }
+    pub struct UnsubscribeResponseArgs<'a> {
+        pub instance_id: Option<flatbuffers::WIPOffset<super::common::ContractInstanceId<'a>>>,
+        pub was_subscribed: bool,
+    }
+    impl<'a> Default for UnsubscribeResponseArgs<'a> {
+        #[inline]
+        fn default() -> Self {
+            UnsubscribeResponseArgs {
+                instance_id: None, // required field
+                was_subscribed: false,
+            }
+        }
+    }
+
+    pub struct UnsubscribeResponseBuilder<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> {
+        fbb_: &'b mut flatbuffers::FlatBufferBuilder<'a, A>,
+        start_: flatbuffers::WIPOffset<flatbuffers::TableUnfinishedWIPOffset>,
+    }
+    impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> UnsubscribeResponseBuilder<'a, 'b, A> {
+        #[inline]
+        pub fn add_instance_id(
+            &mut self,
+            instance_id: flatbuffers::WIPOffset<super::common::ContractInstanceId<'b>>,
+        ) {
+            self.fbb_
+                .push_slot_always::<flatbuffers::WIPOffset<super::common::ContractInstanceId>>(
+                    UnsubscribeResponse::VT_INSTANCE_ID,
+                    instance_id,
+                );
+        }
+        #[inline]
+        pub fn add_was_subscribed(&mut self, was_subscribed: bool) {
+            self.fbb_.push_slot::<bool>(
+                UnsubscribeResponse::VT_WAS_SUBSCRIBED,
+                was_subscribed,
+                false,
+            );
+        }
+        #[inline]
+        pub fn new(
+            _fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>,
+        ) -> UnsubscribeResponseBuilder<'a, 'b, A> {
+            let start = _fbb.start_table();
+            UnsubscribeResponseBuilder {
+                fbb_: _fbb,
+                start_: start,
+            }
+        }
+        #[inline]
+        pub fn finish(self) -> flatbuffers::WIPOffset<UnsubscribeResponse<'a>> {
+            let o = self.fbb_.end_table(self.start_);
+            self.fbb_
+                .required(o, UnsubscribeResponse::VT_INSTANCE_ID, "instance_id");
+            flatbuffers::WIPOffset::new(o.value())
+        }
+    }
+
+    impl core::fmt::Debug for UnsubscribeResponse<'_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let mut ds = f.debug_struct("UnsubscribeResponse");
+            ds.field("instance_id", &self.instance_id());
+            ds.field("was_subscribed", &self.was_subscribed());
+            ds.finish()
+        }
+    }
     pub enum ContractResponseOffset {}
     #[derive(Copy, Clone, PartialEq)]
 
@@ -1424,6 +1581,20 @@ pub mod host_response {
                 None
             }
         }
+
+        #[inline]
+        #[allow(non_snake_case)]
+        pub fn contract_response_as_unsubscribe_response(&self) -> Option<UnsubscribeResponse<'a>> {
+            if self.contract_response_type() == ContractResponseType::UnsubscribeResponse {
+                let u = self.contract_response();
+                // Safety:
+                // Created from a valid Table for this object
+                // Which contains a valid union in this slot
+                Some(unsafe { UnsubscribeResponse::init_from_table(u) })
+            } else {
+                None
+            }
+        }
     }
 
     impl flatbuffers::Verifiable for ContractResponse<'_> {
@@ -1442,6 +1613,7 @@ pub mod host_response {
           ContractResponseType::UpdateResponse => v.verify_union_variant::<flatbuffers::ForwardsUOffset<UpdateResponse>>("ContractResponseType::UpdateResponse", pos),
           ContractResponseType::NotFound => v.verify_union_variant::<flatbuffers::ForwardsUOffset<NotFound>>("ContractResponseType::NotFound", pos),
           ContractResponseType::SubscribeResponse => v.verify_union_variant::<flatbuffers::ForwardsUOffset<SubscribeResponse>>("ContractResponseType::SubscribeResponse", pos),
+          ContractResponseType::UnsubscribeResponse => v.verify_union_variant::<flatbuffers::ForwardsUOffset<UnsubscribeResponse>>("ContractResponseType::UnsubscribeResponse", pos),
           _ => Ok(()),
         }
      })?
@@ -1565,6 +1737,16 @@ pub mod host_response {
                 }
                 ContractResponseType::SubscribeResponse => {
                     if let Some(x) = self.contract_response_as_subscribe_response() {
+                        ds.field("contract_response", &x)
+                    } else {
+                        ds.field(
+                            "contract_response",
+                            &"InvalidFlatbuffer: Union discriminant does not match value.",
+                        )
+                    }
+                }
+                ContractResponseType::UnsubscribeResponse => {
+                    if let Some(x) = self.contract_response_as_unsubscribe_response() {
                         ds.field("contract_response", &x)
                     } else {
                         ds.field(

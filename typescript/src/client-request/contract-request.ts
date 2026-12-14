@@ -8,6 +8,7 @@ import { ContractRequestType, unionToContractRequestType, unionListToContractReq
 import { Get, GetT } from '../client-request/get.js';
 import { Put, PutT } from '../client-request/put.js';
 import { Subscribe, SubscribeT } from '../client-request/subscribe.js';
+import { Unsubscribe, UnsubscribeT } from '../client-request/unsubscribe.js';
 import { Update, UpdateT } from '../client-request/update.js';
 
 
@@ -89,7 +90,7 @@ unpackTo(_o: ContractRequestT): void {
 export class ContractRequestT implements flatbuffers.IGeneratedObject {
 constructor(
   public contractRequestType: ContractRequestType = ContractRequestType.NONE,
-  public contractRequest: GetT|PutT|SubscribeT|UpdateT|null = null
+  public contractRequest: GetT|PutT|SubscribeT|UnsubscribeT|UpdateT|null = null
 ){}
 
 
