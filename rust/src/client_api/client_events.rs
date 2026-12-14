@@ -459,7 +459,9 @@ pub enum ContractRequest<'a> {
     /// keeps the contract hosted for as long as any of them still want it.
     /// Unsubscribing from a contract the client is not subscribed to is not an
     /// error; the reply says so via
-    /// [`ContractResponse::UnsubscribeResponse::was_subscribed`].
+    /// [`ContractResponse::UnsubscribeResponse::was_subscribed`]. An update
+    /// notification the node sent before handling the request can still arrive
+    /// after the reply.
     ///
     /// Appended last on purpose: a variant's position is its bincode tag. A node
     /// older than this variant cannot decode it and answers with an error, so a
@@ -2845,7 +2847,7 @@ mod contract_request_wire_format {
         )))
     }
 
-    // The four sample values whose complete bincode encodings are frozen in
+    // The sample values whose complete bincode encodings are frozen in
     // `wire_format_is_frozen`. Kept byte-for-byte identical to the throwaway
     // generator that produced the frozen vectors, so the freeze is
     // reproducible: construct the value, `bincode::serialize`, compare.
@@ -2904,7 +2906,7 @@ mod contract_request_wire_format {
         }
     }
 
-    /// Complete-byte wire-format freeze for all four variants.
+    /// Complete-byte wire-format freeze for every variant.
     ///
     /// The test also DESERIALIZES each frozen vector, proving the byte
     /// stream still decodes into the expected variant on this build.
@@ -2983,7 +2985,7 @@ mod contract_request_wire_format {
             "Unsubscribe (tag 4) encoding changed"
         );
 
-        // 2. The four variant tags are exactly 0,1,2,3.
+        // 2. The variant tags are exactly 0,1,2,3,4.
         assert_eq!(PUT[..4], 0u32.to_le_bytes());
         assert_eq!(UPDATE[..4], 1u32.to_le_bytes());
         assert_eq!(GET[..4], 2u32.to_le_bytes());
@@ -3033,6 +3035,20 @@ mod contract_request_wire_format {
     /// `ContractResponse` has no full-byte freeze, but `UnsubscribeResponse`'s
     /// tag is pinned: it must stay appended after every variant an older
     /// client knows, which is what makes sending it safe (see its docs).
+    /// Both `into_owned` conversions keep an `Unsubscribe` an `Unsubscribe`.
+    #[test]
+    fn unsubscribe_survives_into_owned() {
+        use crate::client_api::ClientRequest;
+
+        let req = sample_unsubscribe();
+        assert_eq!(req.clone().into_owned(), req);
+        let wrapped = ClientRequest::ContractOp(req.clone());
+        match wrapped.into_owned() {
+            ClientRequest::ContractOp(owned) => assert_eq!(owned, req),
+            other => panic!("into_owned changed the variant: {other:?}"),
+        }
+    }
+
     #[test]
     fn unsubscribe_response_is_appended_last() {
         use crate::client_api::ContractResponse;

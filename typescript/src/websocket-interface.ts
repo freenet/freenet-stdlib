@@ -1248,6 +1248,16 @@ export class FreenetWsApi {
    * fail). Bounding the blast radius to one contract is the point; the host says
    * neither which operation failed nor which of two identical requests, so
    * failing all of them beats stranding the ones that are not the oldest.
+   *
+   * One exception to the fall-back: an unattributable error while an
+   * {@link unsubscribe} is pending fails only the oldest pending unsubscribe.
+   * A node that predates `Unsubscribe` cannot decode it, and answers with a
+   * decode error that cannot name the contract (it never decoded one), at once
+   * and in request order. Failing every queue there would make each
+   * `unsubscribe()` against such a node take down all of the connection's other
+   * in-flight requests. The cost: an unrelated unattributable error arriving
+   * while an unsubscribe is pending fails that unsubscribe instead, and the
+   * request it belonged to waits for its timeout.
    */
   private rejectForError(cause: string): void {
     const error = new Error(cause);
@@ -1260,7 +1270,14 @@ export class FreenetWsApi {
       matched = true;
       this.rejectMatching(queue, key, error);
     }
-    if (!matched) this.rejectAllPending(error);
+    if (matched) return;
+    const oldestUnsubscribe = this.pendingUnsubscribes.shift();
+    if (oldestUnsubscribe !== undefined) {
+      clearTimeout(oldestUnsubscribe.timer);
+      oldestUnsubscribe.reject(error);
+      return;
+    }
+    this.rejectAllPending(error);
   }
 
   /**
@@ -1345,9 +1362,18 @@ export class FreenetWsApi {
    * counts toward the node's per-client subscription limit. Resolves with
    * whether the connection was subscribed; unsubscribing from a contract it is
    * not subscribed to resolves with `false` rather than rejecting. Rejects if
-   * the host reports an error naming the contract (including a node too old to
-   * support unsubscribe), closes the connection, or does not answer within
-   * REQUEST_TIMEOUT_MS.
+   * the host reports an error naming the contract, closes the connection, or
+   * does not answer within REQUEST_TIMEOUT_MS.
+   *
+   * A node that predates unsubscribe answers with an error that cannot name
+   * the contract; that error rejects the oldest pending `unsubscribe()` and
+   * leaves the connection's other requests alone (see `rejectForError`). A
+   * caller that must also work with such nodes can treat a rejection as "not
+   * supported" and fall back to closing the connection, which drops all of its
+   * subscriptions.
+   *
+   * An update notification the node sent before handling the unsubscribe can
+   * still arrive after this resolves.
    *
    * @param unsubscribe - The `UnsubscribeRequest` object
    */
