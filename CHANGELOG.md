@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.4]
+
 ### Added — per-contract client unsubscribe
 
 - `ContractRequest::Unsubscribe { key }` drops the sending client's own
