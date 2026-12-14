@@ -33,6 +33,7 @@ import {
   RelatedContractsT,
   SubscribeT,
   UnregisterDelegateT,
+  UnsubscribeT,
   UpdateT,
   UserInputResponseT,
   WasmDelegateV1T,
@@ -59,6 +60,7 @@ import {
   RequestUserInputT,
   StreamChunkT,
   SubscribeResponseT,
+  UnsubscribeResponseT,
 } from "./host-response";
 import {
   ApplicationMessageT,
@@ -352,6 +354,18 @@ export class SubscribeRequest extends SubscribeT {
 }
 
 /**
+ * Representation of the client unsubscribe request operation: stop receiving
+ * update notifications for one contract this client subscribed to.
+ * @public
+ */
+export class UnsubscribeRequest extends UnsubscribeT {
+  constructor(key: ContractKey | null = null) {
+    const contract_key = key?.get_contract_key();
+    super(contract_key);
+  }
+}
+
+/**
  * Representation of the client disconnect request operation
  * @public
  */
@@ -605,6 +619,14 @@ export interface ResponseHandler {
    */
   onSubscribeResponse?: (key: ContractKey, subscribed: boolean) => void;
   /**
+   * Contract `Unsubscribe` confirmation handler. `wasSubscribed` is false when
+   * the client was not subscribed to the contract, which is not an error.
+   */
+  onUnsubscribeResponse?: (
+    instanceId: ContractInstanceId,
+    wasSubscribed: boolean
+  ) => void;
+  /**
    * `Delegate` response handler
    * @param response
    */
@@ -703,6 +725,16 @@ function mentionsKey(message: string, key: string): boolean {
 }
 
 /**
+ * The refusals a node that predates `Unsubscribe` sends for one, neither of
+ * which can name the contract: freenet-stdlib's flatbuffers decoder
+ * (`unknown ContractRequestType discriminant: 5`, since 0.8.4) and the
+ * catch-all arm of a freenet-core build that decodes the variant but does not
+ * handle it (`unsupported contract operation: ...`).
+ */
+const OLD_NODE_REFUSAL =
+  /unknown ContractRequestType discriminant|unsupported contract operation/;
+
+/**
  * base58-encodes a contract instance id, or returns `null` when the id is
  * missing or not 32 bytes (so a malformed key degrades to "uncorrelated"
  * rather than throwing on the response path).
@@ -773,6 +805,7 @@ export class FreenetWsApi {
   private readonly pendingPuts: PendingRequest<PutResponse>[] = [];
   private readonly pendingUpdates: PendingRequest<UpdateResponse>[] = [];
   private readonly pendingSubscribes: PendingRequest<void>[] = [];
+  private readonly pendingUnsubscribes: PendingRequest<boolean>[] = [];
   /**
    * Whether the lone-put fall-back in {@link takeMatching} may still fire.
    *
@@ -934,6 +967,19 @@ export class FreenetWsApi {
               );
             }
             break;
+          case ContractResponseType.UnsubscribeResponse:
+            const unsub_resp = host_resp.contractResponse as UnsubscribeResponseT;
+            const unsub_id = new Uint8Array(unsub_resp.instanceId?.data ?? []);
+            this.responseHandler.onUnsubscribeResponse?.(
+              unsub_id,
+              unsub_resp.wasSubscribed
+            );
+            this.resolveMatching(
+              this.pendingUnsubscribes,
+              encodeInstanceId(unsub_id),
+              unsub_resp.wasSubscribed
+            );
+            break;
           default:
             const cause = "Contract response type not implemented";
             console.log(cause);
@@ -1061,6 +1107,7 @@ export class FreenetWsApi {
       this.pendingPuts,
       this.pendingUpdates,
       this.pendingSubscribes,
+      this.pendingUnsubscribes,
     ];
   }
 
@@ -1211,6 +1258,20 @@ export class FreenetWsApi {
    * fail). Bounding the blast radius to one contract is the point; the host says
    * neither which operation failed nor which of two identical requests, so
    * failing all of them beats stranding the ones that are not the oldest.
+   *
+   * One exception to the fall-back: a node that predates `Unsubscribe` cannot
+   * decode it, and answers with an error that cannot name the contract (it
+   * never decoded one). A decode failure is answered at once, in request order;
+   * a build that decodes the variant but has no handler for it answers through
+   * its catch-all, without that ordering, so two such refusals may land on each
+   * other's unsubscribe; both fail either way.
+   *
+   * Failing every queue on such a refusal would make each `unsubscribe()`
+   * against such a node take down all of the connection's other in-flight
+   * requests. So an unattributable error that reads like that refusal
+   * ({@link OLD_NODE_REFUSAL}) while an unsubscribe is pending fails only the
+   * oldest pending unsubscribe. Any other unattributable
+   * error still fails everything.
    */
   private rejectForError(cause: string): void {
     const error = new Error(cause);
@@ -1223,7 +1284,16 @@ export class FreenetWsApi {
       matched = true;
       this.rejectMatching(queue, key, error);
     }
-    if (!matched) this.rejectAllPending(error);
+    if (matched) return;
+    const oldestUnsubscribe = OLD_NODE_REFUSAL.test(cause)
+      ? this.pendingUnsubscribes.shift()
+      : undefined;
+    if (oldestUnsubscribe !== undefined) {
+      clearTimeout(oldestUnsubscribe.timer);
+      oldestUnsubscribe.reject(error);
+      return;
+    }
+    this.rejectAllPending(error);
   }
 
   /**
@@ -1297,6 +1367,42 @@ export class FreenetWsApi {
     return this.awaitResponse(
       this.pendingSubscribes,
       instanceIdOf(subscribe.key)
+    );
+  }
+
+  /**
+   * Drops this connection's subscription to one contract and waits for the
+   * host to confirm it.
+   *
+   * Update notifications for the contract stop, and the subscription no longer
+   * counts toward the node's per-client subscription limit. Resolves with
+   * whether the connection was subscribed; unsubscribing from a contract it is
+   * not subscribed to resolves with `false` rather than rejecting. Rejects if
+   * the host reports an error naming the contract, closes the connection, or
+   * does not answer within REQUEST_TIMEOUT_MS.
+   *
+   * A node that predates unsubscribe answers with an error that cannot name
+   * the contract. When it is one of the known refusals ({@link
+   * OLD_NODE_REFUSAL}), it rejects the oldest pending `unsubscribe()` and
+   * leaves the connection's other requests alone (see `rejectForError`); any
+   * other such error fails every pending request. A
+   * rejection does not by itself prove the node lacks support: inspect the
+   * message before concluding so. The only way to shed a subscription on such a
+   * node is to close the connection, which drops every subscription it holds.
+   *
+   * An update notification the node sent before handling the unsubscribe can
+   * still arrive after this resolves.
+   *
+   * @param unsubscribe - The `UnsubscribeRequest` object
+   */
+  async unsubscribe(unsubscribe: UnsubscribeRequest): Promise<boolean> {
+    this.sendRequest(new ClientRequestT(
+      ClientRequestType.ContractRequest,
+      new ContractRequestT(ContractRequestType.Unsubscribe, unsubscribe)
+    ));
+    return this.awaitResponse(
+      this.pendingUnsubscribes,
+      instanceIdOf(unsubscribe.key)
     );
   }
 

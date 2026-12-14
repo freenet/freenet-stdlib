@@ -25,6 +25,7 @@ import {
   UpdateResponseT,
   NotFoundT,
   SubscribeResponseT,
+  UnsubscribeResponseT,
   ErrorT,
 } from "../src/host-response";
 import {
@@ -39,6 +40,7 @@ import {
   ResponseHandler,
   StateUpdate,
   SubscribeRequest,
+  UnsubscribeRequest,
   UpdateData,
   UpdateRequest,
   WasmContractV1,
@@ -49,6 +51,11 @@ import { ContractKeyT } from "../src/common/contract-key";
 import { ContractInstanceIdT } from "../src/common/contract-instance-id";
 import { RelatedContractsT } from "../src/client-request/related-contracts";
 import { UpdateDataType } from "../src/common/update-data-type";
+import { ClientRequest } from "../src/client-request/client-request";
+import { ClientRequestType } from "../src/client-request/client-request-type";
+import { ContractRequestT } from "../src/client-request/contract-request";
+import { ContractRequestType } from "../src/client-request/contract-request-type";
+import { UnsubscribeT } from "../src/client-request/unsubscribe";
 
 const WS_URL = "ws://localhost:1240/contract/command/";
 
@@ -71,6 +78,7 @@ function contractResponse(
     | UpdateResponseT
     | NotFoundT
     | SubscribeResponseT
+    | UnsubscribeResponseT
 ): ArrayBuffer {
   const contractResp = new ContractResponseT(type, response);
   const hostResp = new HostResponseT(
@@ -110,6 +118,19 @@ function subscribeResponseFor(
   return contractResponse(
     ContractResponseType.SubscribeResponse,
     new SubscribeResponseT(keyT(instance), subscribed)
+  );
+}
+
+function unsubscribeResponseFor(
+  instance: Uint8Array,
+  wasSubscribed: boolean
+): ArrayBuffer {
+  return contractResponse(
+    ContractResponseType.UnsubscribeResponse,
+    new UnsubscribeResponseT(
+      new ContractInstanceIdT(Array.from(instance)),
+      wasSubscribed
+    )
   );
 }
 
@@ -438,6 +459,157 @@ describe("request/response correlation", () => {
     expect(await subB).toBeInstanceOf(Error);
   });
 
+  test("unsubscribe() resolves with was_subscribed, matched by contract", async () => {
+    await connect();
+
+    const unsubA = api.unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_A)));
+    const unsubB = api.unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_B)));
+    expect(await statusOf(unsubA)).toEqual("pending");
+
+    // B answers first, and was not subscribed: still a success.
+    send(unsubscribeResponseFor(KEY_B, false));
+    expect(await statusOf(unsubA)).toEqual("pending");
+    await expect(unsubB).resolves.toBe(false);
+
+    send(unsubscribeResponseFor(KEY_A, true));
+    await expect(unsubA).resolves.toBe(true);
+  });
+
+  test("unsubscribe() sends an Unsubscribe request for its contract", async () => {
+    const sent: Uint8Array[] = [];
+    server.on("connection", (socket) => {
+      socket.on("message", (raw) => {
+        sent.push(
+          raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer)
+        );
+      });
+    });
+    await connect();
+
+    api.unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_A))).catch(() => {});
+    await settle();
+
+    expect(sent).toHaveLength(1);
+    const req = ClientRequest.getRootAsClientRequest(
+      new flatbuffers.ByteBuffer(sent[0])
+    ).unpack();
+    expect(req.clientRequestType).toEqual(ClientRequestType.ContractRequest);
+    const contractReq = req.clientRequest as ContractRequestT;
+    expect(contractReq.contractRequestType).toEqual(ContractRequestType.Unsubscribe);
+    const unsub = contractReq.contractRequest as UnsubscribeT;
+    expect(Uint8Array.from(unsub.key!.instance!.data)).toEqual(KEY_A);
+  });
+
+  test("UnsubscribeResponse triggers onUnsubscribeResponse", async () => {
+    const seen: [string, boolean][] = [];
+    await connect(
+      makeHandler({
+        onUnsubscribeResponse: (instanceId, wasSubscribed) => {
+          seen.push([base58.encode(instanceId), wasSubscribed]);
+        },
+      })
+    );
+
+    send(unsubscribeResponseFor(KEY_A, true));
+    send(unsubscribeResponseFor(KEY_B, false));
+    await settle();
+
+    expect(seen).toEqual([
+      [ENCODED_A, true],
+      [ENCODED_B, false],
+    ]);
+  });
+
+  test("unsubscribe() rejects on an error naming its contract", async () => {
+    await connect();
+
+    const unsub = api
+      .unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_A)))
+      .catch((e: Error) => e);
+    const getB = api.get(new GetRequest(new ContractKey(KEY_B), false));
+
+    send(errorResponse(`failed to unsubscribe from contract ${ENCODED_A}, reason: busy`));
+
+    expect(await unsub).toBeInstanceOf(Error);
+    expect(await statusOf(getB)).toEqual("pending");
+  });
+
+  // The errors a node predating Unsubscribe sends back. The first is
+  // freenet-stdlib's `WsApiError::DeserError` Display around
+  // `unknown_union_discriminant` (client_api.rs), which freenet-core sends as
+  // the fbs error message; the second is freenet-core's catch-all arm for a
+  // variant it decodes but does not handle. Neither can name the contract.
+  for (const oldNodeError of [
+    "Failed decoding message from client request: unknown ContractRequestType discriminant: 5",
+    "unsupported contract operation: this node does not support the requested operation type",
+  ]) {
+    test(`an old node's unattributable error fails only the unsubscribe: ${oldNodeError}`, async () => {
+      await connect();
+
+      const getB = api.get(new GetRequest(new ContractKey(KEY_B), false));
+      const sub = api.subscribe(new SubscribeRequest(new ContractKey(KEY_C)));
+      const unsubA = api
+        .unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_A)))
+        .catch((e: Error) => e);
+      const unsubC = api
+        .unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_C)))
+        .catch((e: Error) => e);
+
+      send(errorResponse(oldNodeError));
+
+      expect(await unsubA).toBeInstanceOf(Error);
+      expect(await statusOf(unsubC)).toEqual("pending");
+      expect(await statusOf(getB)).toEqual("pending");
+      expect(await statusOf(sub)).toEqual("pending");
+
+      send(errorResponse(oldNodeError));
+      expect(await unsubC).toBeInstanceOf(Error);
+      expect(await statusOf(getB)).toEqual("pending");
+    });
+  }
+
+  test("an error naming another contract is not taken for an old-node refusal", async () => {
+    await connect();
+
+    const getB = api
+      .get(new GetRequest(new ContractKey(KEY_B), false))
+      .catch((e: Error) => e);
+    const unsubA = api.unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_A)));
+
+    send(
+      errorResponse(
+        `unsupported contract operation for contract ${ENCODED_B}, reason: test`
+      )
+    );
+
+    expect(await getB).toBeInstanceOf(Error);
+    expect(await statusOf(unsubA)).toEqual("pending");
+  });
+
+  test("an unrelated unattributable error fails everything, unsubscribe included", async () => {
+    await connect();
+
+    const getB = api
+      .get(new GetRequest(new ContractKey(KEY_B), false))
+      .catch((e: Error) => e);
+    const unsubA = api
+      .unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_A)))
+      .catch((e: Error) => e);
+    send(errorResponse("connection-wide failure"));
+    expect(await getB).toBeInstanceOf(Error);
+    expect(await unsubA).toBeInstanceOf(Error);
+  });
+
+  test("an unattributable error with no unsubscribe pending still fails everything", async () => {
+    await connect();
+
+    const getB = api
+      .get(new GetRequest(new ContractKey(KEY_B), false))
+      .catch((e: Error) => e);
+    send(errorResponse("connection-wide failure"));
+    expect(await getB).toBeInstanceOf(Error);
+  });
+
   test("an error naming one contract does not reject requests for others", async () => {
     await connect();
 
@@ -615,12 +787,16 @@ describe("request/response correlation", () => {
     const sub = api
       .subscribe(new SubscribeRequest(new ContractKey(KEY_B)))
       .catch((e: Error) => e);
+    const unsub = api
+      .unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_C)))
+      .catch((e: Error) => e);
 
     server.clients().forEach((c) => c.close());
 
     expect(await getA).toBeInstanceOf(Error);
     expect(((await getA) as Error).message).toMatch(/Connection closed/);
     expect(await sub).toBeInstanceOf(Error);
+    expect(await unsub).toBeInstanceOf(Error);
   });
 });
 

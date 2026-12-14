@@ -9,6 +9,7 @@ import { GetResponse, GetResponseT } from '../host-response/get-response.js';
 import { NotFound, NotFoundT } from '../host-response/not-found.js';
 import { PutResponse, PutResponseT } from '../host-response/put-response.js';
 import { SubscribeResponse, SubscribeResponseT } from '../host-response/subscribe-response.js';
+import { UnsubscribeResponse, UnsubscribeResponseT } from '../host-response/unsubscribe-response.js';
 import { UpdateNotification, UpdateNotificationT } from '../host-response/update-notification.js';
 import { UpdateResponse, UpdateResponseT } from '../host-response/update-response.js';
 
@@ -91,7 +92,7 @@ unpackTo(_o: ContractResponseT): void {
 export class ContractResponseT implements flatbuffers.IGeneratedObject {
 constructor(
   public contractResponseType: ContractResponseType = ContractResponseType.NONE,
-  public contractResponse: GetResponseT|NotFoundT|PutResponseT|SubscribeResponseT|UpdateNotificationT|UpdateResponseT|null = null
+  public contractResponse: GetResponseT|NotFoundT|PutResponseT|SubscribeResponseT|UnsubscribeResponseT|UpdateNotificationT|UpdateResponseT|null = null
 ){}
 
 

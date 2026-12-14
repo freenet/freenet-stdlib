@@ -35,6 +35,7 @@ use crate::generated::host_response::{
     PutResponseArgs, RequestUserInput as FbsRequestUserInput, RequestUserInputArgs,
     StreamChunk as FbsHostStreamChunk, StreamChunkArgs as FbsHostStreamChunkArgs,
     SubscribeResponse as FbsSubscribeResponse, SubscribeResponseArgs,
+    UnsubscribeResponse as FbsUnsubscribeResponse, UnsubscribeResponseArgs,
     UpdateNotification as FbsUpdateNotification, UpdateNotificationArgs,
     UpdateResponse as FbsUpdateResponse, UpdateResponseArgs,
 };
@@ -318,6 +319,7 @@ impl ClientRequest<'_> {
                         key,
                         summary: summary.map(StateSummary::into_owned),
                     },
+                    ContractRequest::Unsubscribe { key } => ContractRequest::Unsubscribe { key },
                 };
                 owned.into()
             }
@@ -448,6 +450,27 @@ pub enum ContractRequest<'a> {
         key: ContractInstanceId,
         summary: Option<StateSummary<'a>>,
     },
+    /// Stop receiving update notifications for a contract this client
+    /// subscribed to, and release that subscription's slot toward the node's
+    /// per-client subscription limit.
+    ///
+    /// Affects only the sending client's own subscription: other clients and
+    /// delegates subscribed to the same contract are untouched, and the node
+    /// keeps the contract hosted for as long as any of them still want it.
+    /// Unsubscribing from a contract the client is not subscribed to is not an
+    /// error; the reply says so via
+    /// [`ContractResponse::UnsubscribeResponse::was_subscribed`]. An update
+    /// notification the node sent before handling the request can still arrive
+    /// after the reply.
+    ///
+    /// Appended last on purpose: a variant's position is its bincode tag. A node
+    /// older than this variant cannot decode it and answers with an error, so a
+    /// client that must also support old nodes should fall back to closing its
+    /// connection, which drops every subscription the connection holds.
+    Unsubscribe {
+        /// Instance ID of the contract.
+        key: ContractInstanceId,
+    },
 }
 
 impl ContractRequest<'_> {
@@ -485,6 +508,7 @@ impl ContractRequest<'_> {
                 key,
                 summary: summary.map(StateSummary::into_owned),
             },
+            Self::Unsubscribe { key } => ContractRequest::Unsubscribe { key },
         }
     }
 }
@@ -553,6 +577,16 @@ impl<'a> TryFromFbs<&FbsContractRequest<'a>> for ContractRequest<'a> {
                         .summary()
                         .map(|summary_data| StateSummary::from(summary_data.bytes()));
                     ContractRequest::Subscribe { key, summary }
+                }
+                ContractRequestType::Unsubscribe => {
+                    let unsubscribe = request.contract_request_as_unsubscribe().unwrap();
+                    // Only the instance ID is read, as for Get and Subscribe.
+                    let fbs_key = unsubscribe.key();
+                    let key = crate::contract_interface::key::instance_id_from_fbs(
+                        "ContractKey.instance.data",
+                        fbs_key.instance().data().bytes(),
+                    )?;
+                    ContractRequest::Unsubscribe { key }
                 }
                 // Reachable, not `unreachable!()`: the generated flatbuffers
                 // verifier accepts any unknown union discriminant (`_ => Ok(())`)
@@ -679,6 +713,9 @@ impl Display for ClientRequest<'_> {
                 }
                 ContractRequest::Subscribe { key, .. } => {
                     write!(f, "ContractRequest::Subscribe for `{key}`")
+                }
+                ContractRequest::Unsubscribe { key } => {
+                    write!(f, "ContractRequest::Unsubscribe for `{key}`")
                 }
             },
             ClientRequest::DelegateOp(op) => match op {
@@ -1542,6 +1579,41 @@ impl HostResponse {
                     finish_host_response_buffer(&mut builder, response_offset);
                     Ok(builder.finished_data().to_vec())
                 }
+                ContractResponse::UnsubscribeResponse {
+                    instance_id,
+                    was_subscribed,
+                } => {
+                    let instance_data = builder.create_vector(instance_id.as_bytes());
+                    let instance_offset = FbsContractInstanceId::create(
+                        &mut builder,
+                        &ContractInstanceIdArgs {
+                            data: Some(instance_data),
+                        },
+                    );
+                    let unsub_offset = FbsUnsubscribeResponse::create(
+                        &mut builder,
+                        &UnsubscribeResponseArgs {
+                            instance_id: Some(instance_offset),
+                            was_subscribed,
+                        },
+                    );
+                    let contract_response_offset = FbsContractResponse::create(
+                        &mut builder,
+                        &ContractResponseArgs {
+                            contract_response_type: ContractResponseType::UnsubscribeResponse,
+                            contract_response: Some(unsub_offset.as_union_value()),
+                        },
+                    );
+                    let response_offset = FbsHostResponse::create(
+                        &mut builder,
+                        &HostResponseArgs {
+                            response: Some(contract_response_offset.as_union_value()),
+                            response_type: HostResponseType::ContractResponse,
+                        },
+                    );
+                    finish_host_response_buffer(&mut builder, response_offset);
+                    Ok(builder.finished_data().to_vec())
+                }
             },
             HostResponse::DelegateResponse { key, values } => {
                 let key_data = builder.create_vector(key.bytes());
@@ -1769,6 +1841,9 @@ impl Display for HostResponse {
                 ContractResponse::NotFound { instance_id } => {
                     f.write_fmt(format_args!("not found for `{instance_id}`"))
                 }
+                ContractResponse::UnsubscribeResponse { instance_id, .. } => {
+                    f.write_fmt(format_args!("unsubscribe response for `{instance_id}`"))
+                }
             },
             HostResponse::DelegateResponse { .. } => write!(f, "delegate responses"),
             HostResponse::Ok => write!(f, "ok response"),
@@ -1822,6 +1897,18 @@ pub enum ContractResponse<T = WrappedState> {
     NotFound {
         /// The instance ID that was searched for.
         instance_id: ContractInstanceId,
+    },
+    /// Reply to [`ContractRequest::Unsubscribe`].
+    ///
+    /// The node sends this only in reply to an `Unsubscribe`, which a client
+    /// built against an older stdlib cannot send, so appending it cannot reach
+    /// a receiver that does not know it.
+    UnsubscribeResponse {
+        /// The instance ID from the request.
+        instance_id: ContractInstanceId,
+        /// Whether this client was subscribed before the request. `false` means
+        /// the request changed nothing, which is not an error.
+        was_subscribed: bool,
     },
 }
 
@@ -2329,6 +2416,86 @@ mod client_request_test {
         assert!(long.to_string().contains("got 64 bytes"), "got: {long}");
     }
 
+    /// Build a flatbuffers `ClientRequest` carrying an UNSUBSCRIBE whose key has
+    /// an `instance` vector of the given length.
+    fn unsubscribe_request_with_instance_len(instance_len: usize) -> Vec<u8> {
+        use crate::generated::client_request::{
+            finish_client_request_buffer, ClientRequest as FbsClientRequest, ClientRequestArgs,
+            ClientRequestType, ContractRequest as FbsContractRequest, ContractRequestArgs,
+            ContractRequestType, Unsubscribe as FbsUnsubscribe, UnsubscribeArgs,
+        };
+        use crate::generated::common::{
+            ContractInstanceId as FbsContractInstanceId, ContractInstanceIdArgs,
+            ContractKey as FbsContractKey, ContractKeyArgs,
+        };
+
+        let mut b = flatbuffers::FlatBufferBuilder::new();
+        let instance_data = b.create_vector(&vec![7u8; instance_len]);
+        let instance_offset = FbsContractInstanceId::create(
+            &mut b,
+            &ContractInstanceIdArgs {
+                data: Some(instance_data),
+            },
+        );
+        // An empty code hash, as a client that only knows the instance id sends.
+        let code = Some(b.create_vector::<u8>(&[]));
+        let key_offset = FbsContractKey::create(
+            &mut b,
+            &ContractKeyArgs {
+                instance: Some(instance_offset),
+                code,
+            },
+        );
+        let unsub = FbsUnsubscribe::create(
+            &mut b,
+            &UnsubscribeArgs {
+                key: Some(key_offset),
+            },
+        );
+        let contract_offset = FbsContractRequest::create(
+            &mut b,
+            &ContractRequestArgs {
+                contract_request_type: ContractRequestType::Unsubscribe,
+                contract_request: Some(unsub.as_union_value()),
+            },
+        );
+        let client_offset = FbsClientRequest::create(
+            &mut b,
+            &ClientRequestArgs {
+                client_request_type: ClientRequestType::ContractRequest,
+                client_request: Some(contract_offset.as_union_value()),
+            },
+        );
+        finish_client_request_buffer(&mut b, client_offset);
+        b.finished_data().to_vec()
+    }
+
+    #[test]
+    fn unsubscribe_decodes_from_fbs() {
+        let bytes = unsubscribe_request_with_instance_len(32);
+        let req = decode_client_request(&bytes).expect("a 32-byte instance must decode");
+        assert_eq!(
+            req,
+            ContractRequest::Unsubscribe {
+                key: crate::contract_interface::ContractInstanceId::new([7u8; 32]),
+            }
+        );
+    }
+
+    /// UNSUBSCRIBE is a fourth independent decode site for the length guard.
+    #[test]
+    fn unsubscribe_with_wrong_length_instance_is_rejected_not_panicking() {
+        for len in [8, 64] {
+            let bytes = unsubscribe_request_with_instance_len(len);
+            let err = decode_client_request(&bytes)
+                .expect_err("a wrong-length UNSUBSCRIBE instance must be rejected");
+            assert!(
+                err.to_string().contains(&format!("got {len} bytes")),
+                "got: {err}"
+            );
+        }
+    }
+
     /// A well-formed GET still decodes: the length guard must reject the wrong
     /// size without breaking the right one.
     #[test]
@@ -2369,7 +2536,7 @@ mod client_request_test {
             },
         );
         let dummy = UnregisterDelegate::create(&mut b, &UnregisterDelegateArgs { key: Some(dk) });
-        // 99 is past the max known ContractRequestType (Subscribe = 4).
+        // 99 is past the max known ContractRequestType (Unsubscribe = 5).
         let contract = FbsContractRequest::create(
             &mut b,
             &ContractRequestArgs {
@@ -2438,7 +2605,7 @@ mod delegate_request_wire_format {
         DelegateContainer::Wasm(DelegateWasmAPIVersion::V1(Delegate::from((&code, &params))))
     }
 
-    // The four sample values whose complete bincode encodings are frozen in
+    // The sample values whose complete bincode encodings are frozen in
     // `wire_format_is_frozen`. Kept byte-for-byte identical to the throwaway
     // generator that produced the frozen vectors, so the freeze is
     // reproducible: construct the value, `bincode::serialize`, compare.
@@ -2636,13 +2803,12 @@ mod delegate_request_wire_format {
 /// the wire contract: reordering or inserting a variant anywhere but the end
 /// silently reassigns every following tag and breaks already-deployed clients
 /// (the v0.2.11 break class). `ContractRequest` had no such pin before this
-/// module, and a new `Unsubscribe` variant is about to be appended — this
-/// closes the gap first.
+/// module; it was added just before `Unsubscribe` was appended.
 ///
-/// Each variant (`Put`, `Update`, `Get`, `Subscribe`) is pinned to its FULL
-/// expected byte vector, not just the 4-byte tag, so a field reorder or a
-/// change to a nested type's encoding (`ContractContainer`, `ContractKey`,
-/// `UpdateData`, ...) is caught too. Unlike the `DelegateRequest` freeze,
+/// Each variant (`Put`, `Update`, `Get`, `Subscribe`, `Unsubscribe`) is
+/// pinned to its FULL expected byte vector, not just the 4-byte tag, so a
+/// field reorder or a change to a nested type's encoding
+/// (`ContractContainer`, `ContractKey`, `UpdateData`, ...) is caught too. Unlike the `DelegateRequest` freeze,
 /// there is no earlier shipped commit to anchor these bytes to — this module
 /// establishes the frozen baseline from the current encoding; from here on,
 /// any change to these bytes must be deliberate and version-gated.
@@ -2680,7 +2846,7 @@ mod contract_request_wire_format {
         )))
     }
 
-    // The four sample values whose complete bincode encodings are frozen in
+    // The sample values whose complete bincode encodings are frozen in
     // `wire_format_is_frozen`. Kept byte-for-byte identical to the throwaway
     // generator that produced the frozen vectors, so the freeze is
     // reproducible: construct the value, `bincode::serialize`, compare.
@@ -2733,7 +2899,13 @@ mod contract_request_wire_format {
         }
     }
 
-    /// Complete-byte wire-format freeze for all four variants.
+    fn sample_unsubscribe() -> ContractRequest<'static> {
+        ContractRequest::Unsubscribe {
+            key: ContractInstanceId::new([0x33; 32]),
+        }
+    }
+
+    /// Complete-byte wire-format freeze for every variant.
     ///
     /// The test also DESERIALIZES each frozen vector, proving the byte
     /// stream still decodes into the expected variant on this build.
@@ -2773,6 +2945,12 @@ mod contract_request_wire_format {
             51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 1, 2, 0, 0, 0, 0, 0, 0, 0, 153,
             170,
         ];
+        // Appended in 0.12.4. Unlike the four above, this one IS anchored to
+        // the encoding it first shipped with.
+        const UNSUBSCRIBE: &[u8] = &[
+            4, 0, 0, 0, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51,
+            51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51,
+        ];
 
         // 1. Serialization is byte-stable for every variant.
         assert_eq!(
@@ -2800,12 +2978,18 @@ mod contract_request_wire_format {
             SUBSCRIBE,
             "Subscribe (tag 3) encoding changed"
         );
+        assert_eq!(
+            bincode::serialize(&sample_unsubscribe()).unwrap(),
+            UNSUBSCRIBE,
+            "Unsubscribe (tag 4) encoding changed"
+        );
 
-        // 2. The four variant tags are exactly 0,1,2,3.
+        // 2. The variant tags are exactly 0,1,2,3,4.
         assert_eq!(PUT[..4], 0u32.to_le_bytes());
         assert_eq!(UPDATE[..4], 1u32.to_le_bytes());
         assert_eq!(GET[..4], 2u32.to_le_bytes());
         assert_eq!(SUBSCRIBE[..4], 3u32.to_le_bytes());
+        assert_eq!(UNSUBSCRIBE[..4], 4u32.to_le_bytes());
 
         // 3. Each frozen byte stream still DECODES into its variant on this
         //    build.
@@ -2825,11 +3009,16 @@ mod contract_request_wire_format {
             bincode::deserialize::<ContractRequest>(SUBSCRIBE).unwrap(),
             ContractRequest::Subscribe { .. }
         ));
+        assert!(matches!(
+            bincode::deserialize::<ContractRequest>(UNSUBSCRIBE).unwrap(),
+            ContractRequest::Unsubscribe { .. }
+        ));
     }
 
     /// The flatbuffers union discriminants are fixed by
     /// `schemas/flatbuffers/client_request.fbs`'s declaration order for the
-    /// `ContractRequestType` union (`Put, Update, Get, Subscribe` -> 1..4;
+    /// `ContractRequestType` union (`Put, Update, Get, Subscribe, Unsubscribe`
+    /// -> 1..5;
     /// `0` is the union's implicit `NONE`). Reordering that schema silently
     /// reassigns these the same way reordering the Rust enum reassigns the
     /// bincode tags above.
@@ -2839,6 +3028,50 @@ mod contract_request_wire_format {
         assert_eq!(ContractRequestType::Update.0, 2);
         assert_eq!(ContractRequestType::Get.0, 3);
         assert_eq!(ContractRequestType::Subscribe.0, 4);
+        assert_eq!(ContractRequestType::Unsubscribe.0, 5);
+    }
+
+    /// Both `into_owned` conversions keep an `Unsubscribe` an `Unsubscribe`.
+    #[test]
+    fn unsubscribe_survives_into_owned() {
+        use crate::client_api::ClientRequest;
+
+        let req = sample_unsubscribe();
+        assert_eq!(req.clone().into_owned(), req);
+        let wrapped = ClientRequest::ContractOp(req.clone());
+        match wrapped.into_owned() {
+            ClientRequest::ContractOp(owned) => assert_eq!(owned, req),
+            other => panic!("into_owned changed the variant: {other:?}"),
+        }
+    }
+
+    /// `ContractResponse` has no full-byte freeze, but `UnsubscribeResponse`'s
+    /// tag is pinned: it must stay appended after every variant an older
+    /// client knows, which is what makes sending it safe (see its docs).
+    #[test]
+    fn unsubscribe_response_is_appended_last() {
+        use crate::client_api::ContractResponse;
+        use crate::generated::host_response::ContractResponseType;
+
+        let response: ContractResponse = ContractResponse::UnsubscribeResponse {
+            instance_id: ContractInstanceId::new([0x33; 32]),
+            was_subscribed: true,
+        };
+        let bytes = bincode::serialize(&response).unwrap();
+        assert_eq!(bytes[..4], 6u32.to_le_bytes(), "bincode tag moved");
+        assert_eq!(bytes.len(), 4 + 32 + 1);
+        match bincode::deserialize::<ContractResponse>(&bytes).unwrap() {
+            ContractResponse::UnsubscribeResponse {
+                instance_id,
+                was_subscribed,
+            } => {
+                assert_eq!(instance_id, ContractInstanceId::new([0x33; 32]));
+                assert!(was_subscribed);
+            }
+            other => panic!("decoded as {other:?}"),
+        }
+        assert_eq!(ContractResponseType::SubscribeResponse.0, 6);
+        assert_eq!(ContractResponseType::UnsubscribeResponse.0, 7);
     }
 }
 
@@ -4183,6 +4416,28 @@ mod fbs_decode_hardening {
                 .bytes(),
             key.as_bytes()
         );
+
+        // UnsubscribeResponse (both was_subscribed = true and false)
+        for was_subscribed in [true, false] {
+            let bytes = HostResponse::ContractResponse(ContractResponse::UnsubscribeResponse {
+                instance_id: *key.id(),
+                was_subscribed,
+            })
+            .into_fbs_bytes()
+            .expect("UnsubscribeResponse encodes");
+            let host = root_as_host_response(&bytes).expect("UnsubscribeResponse verifies");
+            assert_eq!(host.response_type(), HostResponseType::ContractResponse);
+            let cr = host.response_as_contract_response().unwrap();
+            assert_eq!(
+                cr.contract_response_type(),
+                ContractResponseType::UnsubscribeResponse
+            );
+            let resp = cr
+                .contract_response_as_unsubscribe_response()
+                .expect("must decode as the UnsubscribeResponse union variant");
+            assert_eq!(resp.instance_id().data().bytes(), key.as_bytes());
+            assert_eq!(resp.was_subscribed(), was_subscribed);
+        }
 
         // DelegateResponse
         let dkey = DelegateKey::new([0x22; 32], crate::code_hash::CodeHash::new([0x33; 32]));

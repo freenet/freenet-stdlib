@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+### Added — per-contract client unsubscribe
+
+- `ContractRequest::Unsubscribe { key }` drops the sending client's own
+  subscription to one contract: its update notifications stop and its slot
+  toward the node's per-client subscription limit is released, without closing
+  the connection. Other subscribers to the contract are unaffected. Answered
+  with the new `ContractResponse::UnsubscribeResponse { instance_id,
+  was_subscribed }`; unsubscribing from a contract the client is not subscribed
+  to is not an error (`was_subscribed: false`).
+- Appended last in both enums (bincode tag 4 and 6) and in the flatbuffers
+  unions (`ContractRequestType::Unsubscribe` = 5,
+  `ContractResponseType::UnsubscribeResponse` = 7), so no existing tag moves.
+  A node older than this cannot decode the request. It replies with an error
+  and keeps the connection open (nodes built on stdlib 0.8.4 or later; an older
+  flatbuffers decoder panics the connection's task instead). A client that must
+  also work with such nodes can fall back to closing its connection. The node
+  sends the response only in reply to the request, so it never reaches a client
+  that does not know it.
+- TypeScript: regenerated bindings (`Unsubscribe`, `UnsubscribeResponse`),
+  `FreenetWsApi.unsubscribe(new UnsubscribeRequest(key))` (resolves with
+  `wasSubscribed`), and an optional `ResponseHandler.onUnsubscribeResponse`.
+  A node that predates unsubscribe answers with an error that cannot name the
+  contract; the TS client recognises the refusals network-mode nodes send and
+  attributes them to the oldest pending `unsubscribe()` instead of failing
+  every in-flight request on the connection. Other unattributable errors still fail every pending request.
+- An update notification sent before the node handled the unsubscribe can still
+  arrive after the reply.
+
 ## [0.12.3]
 
 ### Fixed

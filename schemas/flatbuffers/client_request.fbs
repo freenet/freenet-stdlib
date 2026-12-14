@@ -63,11 +63,19 @@ table Subscribe {
   summary:[ubyte];
 }
 
+// Drop this client's subscription to one contract. Only the key's instance id
+// is read; the code hash may be left empty.
+table Unsubscribe {
+  key:common.ContractKey(required);
+}
+
+// Append only: a member's position is its wire discriminant.
 union ContractRequestType {
   Put,
   Update,
   Get,
-  Subscribe
+  Subscribe,
+  Unsubscribe
 }
 
 table ClientResponse {
