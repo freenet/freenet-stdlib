@@ -24,9 +24,9 @@
   `FreenetWsApi.unsubscribe(new UnsubscribeRequest(key))` (resolves with
   `wasSubscribed`), and an optional `ResponseHandler.onUnsubscribeResponse`.
   A node that predates unsubscribe answers with an error that cannot name the
-  contract; the TS client recognises those refusals and attributes them to the
-  oldest pending `unsubscribe()` instead of failing every in-flight request on
-  the connection. Other unattributable errors still fail every pending request.
+  contract; the TS client recognises the refusals network-mode nodes send and
+  attributes them to the oldest pending `unsubscribe()` instead of failing
+  every in-flight request on the connection. Other unattributable errors still fail every pending request.
 - An update notification sent before the node handled the unsubscribe can still
   arrive after the reply.
 

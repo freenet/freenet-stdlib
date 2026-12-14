@@ -2605,7 +2605,7 @@ mod delegate_request_wire_format {
         DelegateContainer::Wasm(DelegateWasmAPIVersion::V1(Delegate::from((&code, &params))))
     }
 
-    // The four sample values whose complete bincode encodings are frozen in
+    // The sample values whose complete bincode encodings are frozen in
     // `wire_format_is_frozen`. Kept byte-for-byte identical to the throwaway
     // generator that produced the frozen vectors, so the freeze is
     // reproducible: construct the value, `bincode::serialize`, compare.
@@ -2803,13 +2803,12 @@ mod delegate_request_wire_format {
 /// the wire contract: reordering or inserting a variant anywhere but the end
 /// silently reassigns every following tag and breaks already-deployed clients
 /// (the v0.2.11 break class). `ContractRequest` had no such pin before this
-/// module, and a new `Unsubscribe` variant is about to be appended — this
-/// closes the gap first.
+/// module; it was added just before `Unsubscribe` was appended.
 ///
-/// Each variant (`Put`, `Update`, `Get`, `Subscribe`) is pinned to its FULL
-/// expected byte vector, not just the 4-byte tag, so a field reorder or a
-/// change to a nested type's encoding (`ContractContainer`, `ContractKey`,
-/// `UpdateData`, ...) is caught too. Unlike the `DelegateRequest` freeze,
+/// Each variant (`Put`, `Update`, `Get`, `Subscribe`, `Unsubscribe`) is
+/// pinned to its FULL expected byte vector, not just the 4-byte tag, so a
+/// field reorder or a change to a nested type's encoding
+/// (`ContractContainer`, `ContractKey`, `UpdateData`, ...) is caught too. Unlike the `DelegateRequest` freeze,
 /// there is no earlier shipped commit to anchor these bytes to — this module
 /// establishes the frozen baseline from the current encoding; from here on,
 /// any change to these bytes must be deliberate and version-gated.
