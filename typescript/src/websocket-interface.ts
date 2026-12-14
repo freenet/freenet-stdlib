@@ -729,6 +729,16 @@ function mentionsKey(message: string, key: string): boolean {
  * missing or not 32 bytes (so a malformed key degrades to "uncorrelated"
  * rather than throwing on the response path).
  */
+/**
+ * The refusals a node that predates `Unsubscribe` sends for one, neither of
+ * which can name the contract: freenet-stdlib's flatbuffers decoder
+ * (`unknown ContractRequestType discriminant: 5`, since 0.8.4) and the
+ * catch-all arm of a freenet-core build that decodes the variant but does not
+ * handle it (`unsupported contract operation: ...`).
+ */
+const OLD_NODE_REFUSAL =
+  /unknown ContractRequestType discriminant|unsupported contract operation/;
+
 function encodeInstanceId(
   data: number[] | Uint8Array | null | undefined
 ): string | null {
@@ -1249,15 +1259,17 @@ export class FreenetWsApi {
    * neither which operation failed nor which of two identical requests, so
    * failing all of them beats stranding the ones that are not the oldest.
    *
-   * One exception to the fall-back: an unattributable error while an
-   * {@link unsubscribe} is pending fails only the oldest pending unsubscribe.
-   * A node that predates `Unsubscribe` cannot decode it, and answers with a
-   * decode error that cannot name the contract (it never decoded one), at once
-   * and in request order. Failing every queue there would make each
-   * `unsubscribe()` against such a node take down all of the connection's other
-   * in-flight requests. The cost: an unrelated unattributable error arriving
-   * while an unsubscribe is pending fails that unsubscribe instead, and the
-   * request it belonged to waits for its timeout.
+   * One exception to the fall-back: a node that predates `Unsubscribe` cannot
+   * decode it, and answers with an error that cannot name the contract (it
+   * never decoded one). A decode failure is answered at once, in request order;
+   * a build that decodes the variant but has no handler for it answers through
+   * its catch-all, without that ordering, so two such refusals may land on each
+   * other's unsubscribe, both of which fail regardless. Failing every queue there would
+   * make each `unsubscribe()` against such a node take down all of the
+   * connection's other in-flight requests. So an unattributable error that reads
+   * like that refusal ({@link OLD_NODE_REFUSAL}) while an unsubscribe is
+   * pending fails only the oldest pending unsubscribe. Any other unattributable
+   * error still fails everything.
    */
   private rejectForError(cause: string): void {
     const error = new Error(cause);
@@ -1271,7 +1283,9 @@ export class FreenetWsApi {
       this.rejectMatching(queue, key, error);
     }
     if (matched) return;
-    const oldestUnsubscribe = this.pendingUnsubscribes.shift();
+    const oldestUnsubscribe = OLD_NODE_REFUSAL.test(cause)
+      ? this.pendingUnsubscribes.shift()
+      : undefined;
     if (oldestUnsubscribe !== undefined) {
       clearTimeout(oldestUnsubscribe.timer);
       oldestUnsubscribe.reject(error);
@@ -1368,9 +1382,9 @@ export class FreenetWsApi {
    * A node that predates unsubscribe answers with an error that cannot name
    * the contract; that error rejects the oldest pending `unsubscribe()` and
    * leaves the connection's other requests alone (see `rejectForError`). A
-   * caller that must also work with such nodes can treat a rejection as "not
-   * supported" and fall back to closing the connection, which drops all of its
-   * subscriptions.
+   * rejection does not by itself prove the node lacks support: inspect the
+   * message before concluding so. The only way to shed a subscription on such a
+   * node is to close the connection, which drops every subscription it holds.
    *
    * An update notification the node sent before handling the unsubscribe can
    * still arrive after this resolves.

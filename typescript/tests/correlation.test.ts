@@ -534,12 +534,13 @@ describe("request/response correlation", () => {
     expect(await statusOf(getB)).toEqual("pending");
   });
 
-  // The exact errors a node predating Unsubscribe sends back: freenet-stdlib's
-  // flatbuffers decoder (`unknown_union_discriminant`) and freenet-core's
-  // catch-all arm for a variant it decodes but does not handle. Neither can
-  // name the contract.
+  // The errors a node predating Unsubscribe sends back. The first is
+  // freenet-stdlib's `WsApiError::DeserError` Display around
+  // `unknown_union_discriminant` (client_api.rs), which freenet-core sends as
+  // the fbs error message; the second is freenet-core's catch-all arm for a
+  // variant it decodes but does not handle. Neither can name the contract.
   for (const oldNodeError of [
-    "deserialization error: unknown ContractRequestType discriminant: 5",
+    "Failed decoding message from client request: unknown ContractRequestType discriminant: 5",
     "unsupported contract operation: this node does not support the requested operation type",
   ]) {
     test(`an old node's unattributable error fails only the unsubscribe: ${oldNodeError}`, async () => {
@@ -566,6 +567,38 @@ describe("request/response correlation", () => {
       expect(await statusOf(getB)).toEqual("pending");
     });
   }
+
+  test("an error naming another contract is not taken for an old-node refusal", async () => {
+    await connect();
+
+    const getB = api
+      .get(new GetRequest(new ContractKey(KEY_B), false))
+      .catch((e: Error) => e);
+    const unsubA = api.unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_A)));
+
+    send(
+      errorResponse(
+        `unsupported contract operation for contract ${ENCODED_B}, reason: test`
+      )
+    );
+
+    expect(await getB).toBeInstanceOf(Error);
+    expect(await statusOf(unsubA)).toEqual("pending");
+  });
+
+  test("an unrelated unattributable error fails everything, unsubscribe included", async () => {
+    await connect();
+
+    const getB = api
+      .get(new GetRequest(new ContractKey(KEY_B), false))
+      .catch((e: Error) => e);
+    const unsubA = api
+      .unsubscribe(new UnsubscribeRequest(new ContractKey(KEY_A)))
+      .catch((e: Error) => e);
+    send(errorResponse("connection-wide failure"));
+    expect(await getB).toBeInstanceOf(Error);
+    expect(await unsubA).toBeInstanceOf(Error);
+  });
 
   test("an unattributable error with no unsubscribe pending still fails everything", async () => {
     await connect();

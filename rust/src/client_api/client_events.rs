@@ -3032,9 +3032,6 @@ mod contract_request_wire_format {
         assert_eq!(ContractRequestType::Unsubscribe.0, 5);
     }
 
-    /// `ContractResponse` has no full-byte freeze, but `UnsubscribeResponse`'s
-    /// tag is pinned: it must stay appended after every variant an older
-    /// client knows, which is what makes sending it safe (see its docs).
     /// Both `into_owned` conversions keep an `Unsubscribe` an `Unsubscribe`.
     #[test]
     fn unsubscribe_survives_into_owned() {
@@ -3049,6 +3046,9 @@ mod contract_request_wire_format {
         }
     }
 
+    /// `ContractResponse` has no full-byte freeze, but `UnsubscribeResponse`'s
+    /// tag is pinned: it must stay appended after every variant an older
+    /// client knows, which is what makes sending it safe (see its docs).
     #[test]
     fn unsubscribe_response_is_appended_last() {
         use crate::client_api::ContractResponse;
