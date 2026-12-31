@@ -222,7 +222,10 @@ macro_rules! serde_via_bytes {
                         <$ty>::from_bytes(&buf).map_err(serde::de::Error::custom)
                     }
                 }
-                d.deserialize_bytes(V)
+                // Not `deserialize_bytes`: ciborium then rejects any byte
+                // string longer than its scratch buffer (4096 bytes in
+                // `from_reader`), which an ML-DSA-87 signature exceeds.
+                d.deserialize_byte_buf(V)
             }
         }
     };
