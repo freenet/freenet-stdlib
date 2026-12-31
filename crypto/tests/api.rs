@@ -625,3 +625,55 @@ fn serde_round_trips_as_bytes() {
     // Decoding runs the same checks: a short key is rejected.
     assert!(serde_json::from_str::<VerifyingKey>("[0,1,0,0,0,1,7]").is_err());
 }
+
+/// Writes `v` as CBOR, checks that it is one byte string longer than the
+/// 4096-byte scratch buffer `ciborium::from_reader` uses, and reads it back.
+#[cfg(feature = "serde")]
+fn assert_large_cbor_round_trip<T>(v: &T, encoded: Vec<u8>)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    assert!(encoded.len() > 4096, "only {} bytes", encoded.len());
+    let mut cbor = Vec::new();
+    ciborium::into_writer(v, &mut cbor).unwrap();
+    let mut expected = Vec::new();
+    ciborium::into_writer(&ciborium::Value::Bytes(encoded), &mut expected).unwrap();
+    assert_eq!(cbor, expected);
+    let back: T = ciborium::from_reader(cbor.as_slice()).unwrap();
+    assert_eq!(back, *v);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn large_signature_round_trips_through_cbor() {
+    let sigs = keys(16, &[AlgId::ML_DSA_87]).sign(DOMAIN, b"m").unwrap();
+    let sig = sigs.get(AlgId::ML_DSA_87).unwrap();
+    assert_large_cbor_round_trip(sig, sig.to_bytes());
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn large_sets_round_trip_through_cbor() {
+    let sk = keys(17, &ALL);
+    let vk = sk.verifying_keys();
+    assert_large_cbor_round_trip(&vk, vk.to_bytes());
+    let sigs = sk.sign(DOMAIN, b"m").unwrap();
+    assert_large_cbor_round_trip(&sigs, sigs.to_bytes());
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn largest_unknown_entry_round_trips_through_cbor_and_one_more_byte_is_rejected() {
+    let sig = Signature::new(UNKNOWN, vec![7; MAX_UNKNOWN_LEN]).unwrap();
+    assert_large_cbor_round_trip(&sig, sig.to_bytes());
+
+    let too_long = entry(UNKNOWN.0, &vec![7; MAX_UNKNOWN_LEN + 1]);
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&ciborium::Value::Bytes(too_long), &mut cbor).unwrap();
+    let err = ciborium::from_reader::<Signature, _>(cbor.as_slice()).unwrap_err();
+    let want = Error::UnknownTooLong {
+        alg: UNKNOWN,
+        len: MAX_UNKNOWN_LEN + 1,
+    };
+    assert!(err.to_string().contains(&want.to_string()), "{err}");
+}

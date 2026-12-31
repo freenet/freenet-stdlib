@@ -3,7 +3,18 @@
 Every entry says whether output bytes change. A release that changes any
 output byte re-keys every contract and delegate that upgrades to it.
 
-## 0.1.1 (unreleased)
+## 0.1.2 (unreleased)
+
+No output byte changes.
+
+- Fix (feature `serde`): values whose encoding is longer than 4096 bytes, such
+  as an ML-DSA-87 or SLH-DSA signature or a set that holds one, could be
+  written as CBOR with `ciborium` but not read back with
+  `ciborium::from_reader`. They now read back, including data that earlier
+  versions wrote. `ciborium` now also accepts these values as
+  indefinite-length byte strings; writing never produces those.
+
+## 0.1.1 (2026-12-04)
 
 No output byte changes. The known-answer tests in `tests/kat.rs` pass
 unchanged, including the SLH-DSA vectors.
