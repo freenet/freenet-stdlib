@@ -11,8 +11,11 @@ No output byte changes.
   as an ML-DSA-87 or SLH-DSA signature or a set that holds one, could be
   written as CBOR with `ciborium` but not read back with
   `ciborium::from_reader`. They now read back, including data that earlier
-  versions wrote. `ciborium` now also accepts these values as
-  indefinite-length byte strings; writing never produces those.
+  versions wrote.
+- With `ciborium`, a tagged value or set of any size is now also accepted as an
+  indefinite-length byte string (writing never produces one), and a byte string
+  is read in full before its length is checked. When reading from an untrusted
+  stream, limit the reader.
 
 ## 0.1.1 (2026-12-04)
 
