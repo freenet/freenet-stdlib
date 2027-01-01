@@ -741,6 +741,14 @@ const OLD_NODE_REFUSAL =
   /unknown ContractRequestType discriminant|unsupported contract operation/;
 
 /**
+ * The parts of an error that name a contract the failed one depends on
+ * (`ContractError::MissingRelated` and `ContractStackOverflow`). The node can
+ * send them without naming the contract whose put or update failed.
+ */
+const DEPENDENCY_MENTION =
+  /(?:missing related contract|dependency contract stack overflow)\s*:\s*[1-9A-HJ-NP-Za-km-z]+/g;
+
+/**
  * base58-encodes a contract instance id, or returns `null` when the id is
  * missing or not 32 bytes (so a malformed key degrades to "uncorrelated"
  * rather than throwing on the response path).
@@ -866,15 +874,17 @@ export class FreenetWsApi {
   }
 
   /**
-   * Runs a `ResponseHandler` callback, logging anything it throws. A bug in the
-   * application's callback must not stop the response from settling the promise
-   * that waits for it.
+   * Runs a `ResponseHandler` callback. A bug in the application's callback must
+   * not stop the response from settling the promise that waits for it, so an
+   * exception is reported as uncaught (`window.onerror`) where the platform can
+   * do that without unwinding, and logged elsewhere.
    */
   private callHandler(callback: () => void): void {
     try {
       callback();
     } catch (err) {
-      console.error("ResponseHandler callback threw:", err);
+      if (typeof reportError === "function") reportError(err);
+      else console.error("ResponseHandler callback threw:", err);
     }
   }
 
@@ -1318,9 +1328,17 @@ export class FreenetWsApi {
    * is waiting on it, so no promise is failed; `onErr` has already reported it.
    *
    * When no key we know appears in the message the error cannot be attributed —
-   * it may be connection-wide, or name the key the host computed for a put — so
+   * it may be connection-wide, or name a key only the host computed for a put — so
    * every pending request is failed. That keeps a genuinely fatal error from
    * leaving callers hanging for the full timeout.
+   *
+   * A dependency named in the message ({@link DEPENDENCY_MENTION}) is ignored:
+   * it is not the contract that failed. If nothing else is named, some pending
+   * put or update failed and the message does not say which.
+   *
+   * One case waits for the timeout: the host computed another key for a put
+   * than its container carries, that key was requested earlier, and the put
+   * fails. The error then reads like a late one for the earlier request.
    *
    * Residual imprecision, deliberately accepted: every in-flight request naming
    * that contract fails, across operations (a get and an update on the same
@@ -1345,10 +1363,11 @@ export class FreenetWsApi {
    */
   private rejectForError(cause: string): void {
     const error = new Error(cause);
+    const subject = cause.replace(DEPENDENCY_MENTION, "");
     let matched = false;
     for (const queue of this.allPendingQueues) {
       const key = queue.find(
-        (p) => p.key !== null && mentionsKey(cause, p.key)
+        (p) => p.key !== null && mentionsKey(subject, p.key)
       )?.key;
       if (key === undefined) continue;
       matched = true;
@@ -1356,7 +1375,7 @@ export class FreenetWsApi {
     }
     if (matched) return;
     for (const key of this.requestedKeys) {
-      if (mentionsKey(cause, key)) return;
+      if (mentionsKey(subject, key)) return;
     }
     const oldestUnsubscribe = OLD_NODE_REFUSAL.test(cause)
       ? this.pendingUnsubscribes.shift()
