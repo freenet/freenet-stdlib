@@ -21,7 +21,7 @@ readme = "README.md"
 [dependencies]
 blake3 = { version = "1.5", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["zeroize"] }
-getrandom = { version = "0.3", default-features = false, optional = true }
+getrandom = { version = "0.4", default-features = false, optional = true }
 # ml-kem, ml-dsa and slh-dsa are pinned exactly: every output byte of this
 # crate is a wire format, and these are young crates. Bump them only in a
 # release that re-runs the known-answer tests.
