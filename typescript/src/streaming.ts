@@ -21,11 +21,18 @@ interface StreamState {
   chunks: (Uint8Array | null)[];
   total: number;
   received: number;
-  createdAt: number;
+  lastActivity: number;
 }
 
-/** Stream timeout in milliseconds (60 seconds, matches Rust STREAM_TTL). */
+/**
+ * How long an incomplete stream may go without a new chunk before it is
+ * discarded (60 seconds, matches Rust STREAM_TTL). The whole transfer may take
+ * longer.
+ */
 const STREAM_TTL_MS = 60_000;
+
+/** How many expired streams are remembered (matches Rust MAX_EXPIRED_STREAMS). */
+const MAX_EXPIRED_STREAMS = 64;
 
 /**
  * Reassembly buffer keyed by stream ID. Supports concurrent streams.
@@ -33,10 +40,20 @@ const STREAM_TTL_MS = 60_000;
  */
 export class ReassemblyBuffer {
   private streams = new Map<number, StreamState>();
+  /**
+   * Streams discarded while incomplete, oldest first, each with whether a late
+   * chunk has already been reported.
+   */
+  private expired = new Map<number, boolean>();
 
   /**
    * Feed a chunk into the buffer. Returns the fully reassembled payload
    * when all chunks for a stream have arrived, or null if more chunks needed.
+   *
+   * An incomplete stream that gets no chunk for 60 seconds is discarded when a
+   * chunk of another stream arrives. The first late chunk of a discarded stream
+   * throws; the rest of that transfer is ignored, so one lost transfer is
+   * reported once. Chunk 0 starts the stream afresh.
    */
   receiveChunk(
     streamId: number,
@@ -58,7 +75,10 @@ export class ReassemblyBuffer {
       );
     }
 
-    this.evictStale();
+    this.evictStale(streamId);
+    if (this.isLateChunk(streamId, index, total)) {
+      return null;
+    }
 
     if (
       !this.streams.has(streamId) &&
@@ -75,7 +95,7 @@ export class ReassemblyBuffer {
         chunks: new Array(total).fill(null),
         total,
         received: 0,
-        createdAt: Date.now(),
+        lastActivity: Date.now(),
       };
       this.streams.set(streamId, state);
     }
@@ -94,6 +114,7 @@ export class ReassemblyBuffer {
 
     state.chunks[index] = data;
     state.received += 1;
+    state.lastActivity = Date.now();
 
     if (state.received === state.total) {
       this.streams.delete(streamId);
@@ -118,12 +139,46 @@ export class ReassemblyBuffer {
     return this.streams.delete(streamId);
   }
 
-  private evictStale(): void {
+  /**
+   * Discards streams that have gone quiet, except `current`: its next chunk has
+   * just arrived, so however long that took, the transfer is alive.
+   */
+  private evictStale(current: number): void {
     const now = Date.now();
     for (const [id, state] of this.streams) {
-      if (now - state.createdAt > STREAM_TTL_MS) {
+      if (id !== current && now - state.lastActivity >= STREAM_TTL_MS) {
         this.streams.delete(id);
+        this.expired.set(id, false);
       }
     }
+    for (const id of this.expired.keys()) {
+      if (this.expired.size <= MAX_EXPIRED_STREAMS) break;
+      this.expired.delete(id);
+    }
+  }
+
+  /**
+   * Whether this chunk belongs to an expired stream and must be ignored.
+   * Without this, a late chunk would open a new stream that can never complete,
+   * and the transfer would be lost without an error.
+   */
+  private isLateChunk(streamId: number, index: number, total: number): boolean {
+    const reported = this.expired.get(streamId);
+    if (reported === undefined) return false;
+    if (index === 0) {
+      this.expired.delete(streamId);
+      return false;
+    }
+    if (index + 1 === total) {
+      this.expired.delete(streamId);
+    } else {
+      this.expired.set(streamId, true);
+    }
+    if (!reported) {
+      throw new StreamError(
+        `stream ${streamId} expired: no chunk arrived for too long, so the transfer was discarded and has to be retried`
+      );
+    }
+    return true;
   }
 }

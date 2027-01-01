@@ -5,6 +5,8 @@
 //! multiple streams can be reassembled concurrently.
 
 use std::collections::HashMap;
+#[cfg(not(target_family = "wasm"))]
+use std::collections::VecDeque;
 
 use bytes::Bytes;
 
@@ -125,34 +127,60 @@ pub enum StreamError {
     Truncated { received: u64, expected: u64 },
     #[error("stream overflow: received {received} bytes, expected at most {expected} bytes")]
     Overflow { received: u64, expected: u64 },
+    #[error("stream {stream_id} expired: no chunk arrived for too long, so the transfer was discarded and has to be retried")]
+    Expired { stream_id: u32 },
 }
 
-/// Timeout for incomplete streams in the reassembly buffer.
+/// How long an incomplete stream may go without a new chunk before the
+/// reassembly buffer discards it. The whole transfer may take longer.
 #[cfg(not(target_family = "wasm"))]
 const STREAM_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How many expired streams a `ReassemblyBuffer` remembers, so that it can
+/// report their late chunks. The oldest is forgotten first.
+#[cfg(not(target_family = "wasm"))]
+const MAX_EXPIRED_STREAMS: usize = 64;
 
 struct StreamState {
     chunks: Vec<Option<Bytes>>,
     total: u32,
     received: u32,
     #[cfg(not(target_family = "wasm"))]
-    created_at: std::time::Instant,
+    last_activity: std::time::Instant,
+}
+
+/// A stream that was discarded while incomplete.
+#[cfg(not(target_family = "wasm"))]
+struct ExpiredStream {
+    stream_id: u32,
+    /// Whether a late chunk has already returned [`StreamError::Expired`].
+    reported: bool,
 }
 
 /// Reassembly buffer keyed by stream ID. Supports concurrent streams.
 pub struct ReassemblyBuffer {
     streams: HashMap<u32, StreamState>,
+    #[cfg(not(target_family = "wasm"))]
+    expired: VecDeque<ExpiredStream>,
 }
 
 impl ReassemblyBuffer {
     pub fn new() -> Self {
         Self {
             streams: HashMap::new(),
+            #[cfg(not(target_family = "wasm"))]
+            expired: VecDeque::new(),
         }
     }
 
     /// Feed a chunk into the buffer. Returns the fully reassembled payload
     /// when all chunks for a stream have arrived.
+    ///
+    /// An incomplete stream that gets no chunk for 60 seconds is discarded when
+    /// a chunk of another stream arrives. The first late chunk of a discarded
+    /// stream returns [`StreamError::Expired`]; the rest of that transfer is
+    /// ignored, so one lost transfer is reported once. Chunk 0 starts the stream
+    /// afresh. (On wasm, which has no monotonic clock here, streams never expire.)
     pub fn receive_chunk(
         &mut self,
         stream_id: u32,
@@ -179,7 +207,12 @@ impl ReassemblyBuffer {
 
         // Evict stale entries before checking the concurrent limit.
         #[cfg(not(target_family = "wasm"))]
-        self.evict_stale();
+        {
+            self.evict_stale(stream_id);
+            if self.is_late_chunk(stream_id, index, total)? {
+                return Ok(None);
+            }
+        }
 
         // Reject new streams when the concurrent stream limit is reached.
         if !self.streams.contains_key(&stream_id) && self.streams.len() >= MAX_CONCURRENT_STREAMS {
@@ -197,7 +230,7 @@ impl ReassemblyBuffer {
                 total,
                 received: 0,
                 #[cfg(not(target_family = "wasm"))]
-                created_at: std::time::Instant::now(),
+                last_activity: std::time::Instant::now(),
             });
 
         if state.total != total {
@@ -215,6 +248,10 @@ impl ReassemblyBuffer {
 
         state.chunks[idx] = Some(data);
         state.received += 1;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            state.last_activity = std::time::Instant::now();
+        }
 
         if state.received == state.total {
             let state = self.streams.remove(&stream_id).unwrap();
@@ -234,11 +271,69 @@ impl ReassemblyBuffer {
         self.streams.remove(&stream_id).is_some()
     }
 
+    /// Discard streams that have gone quiet, except `current`: its next chunk has
+    /// just arrived, so however long that took, the transfer is alive.
     #[cfg(not(target_family = "wasm"))]
-    fn evict_stale(&mut self) {
+    fn evict_stale(&mut self, current: u32) {
         let now = std::time::Instant::now();
-        self.streams
-            .retain(|_id, state| now.duration_since(state.created_at) < STREAM_TTL);
+        let expired = &mut self.expired;
+        self.streams.retain(|&stream_id, state| {
+            let keep = stream_id == current || now.duration_since(state.last_activity) < STREAM_TTL;
+            if !keep {
+                tracing::warn!(
+                    stream_id,
+                    received = state.received,
+                    total = state.total,
+                    "discarding a stream that stopped receiving chunks"
+                );
+                expired.push_back(ExpiredStream {
+                    stream_id,
+                    reported: false,
+                });
+            }
+            keep
+        });
+        while self.expired.len() > MAX_EXPIRED_STREAMS {
+            self.expired.pop_front();
+        }
+    }
+
+    /// Whether this chunk belongs to an expired stream and must be ignored.
+    ///
+    /// Without this, a late chunk would open a new stream that can never
+    /// complete, and the transfer would be lost without an error. Relies on
+    /// senders sending the chunks of a stream in order, as all of ours do.
+    #[cfg(not(target_family = "wasm"))]
+    fn is_late_chunk(
+        &mut self,
+        stream_id: u32,
+        index: u32,
+        total: u32,
+    ) -> Result<bool, StreamError> {
+        let Some(pos) = self.expired.iter().position(|e| e.stream_id == stream_id) else {
+            return Ok(false);
+        };
+        if index == 0 {
+            self.expired.remove(pos);
+            return Ok(false);
+        }
+        let reported = std::mem::replace(&mut self.expired[pos].reported, true);
+        if index + 1 == total {
+            self.expired.remove(pos);
+        }
+        if reported {
+            Ok(true)
+        } else {
+            Err(StreamError::Expired { stream_id })
+        }
+    }
+
+    /// Pretend that `by` has passed since every stream's last chunk.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn age(&mut self, by: std::time::Duration) {
+        for state in self.streams.values_mut() {
+            state.last_activity -= by;
+        }
     }
 }
 
@@ -678,6 +773,85 @@ mod tests {
         // Can start a new stream with the same id
         buf.receive_chunk(1, 0, 2, Bytes::from_static(&[4, 5]))
             .unwrap();
+    }
+
+    fn chunk(byte: u8) -> Bytes {
+        Bytes::from(vec![byte])
+    }
+
+    /// A transfer may take far longer than `STREAM_TTL` while chunks keep coming.
+    #[test]
+    fn slow_stream_with_steady_chunks_completes() {
+        let mut buf = ReassemblyBuffer::new();
+        for i in 0..6 {
+            assert!(buf
+                .receive_chunk(1, i, 7, chunk(i as u8))
+                .unwrap()
+                .is_none());
+            buf.age(STREAM_TTL / 2);
+            // Another stream's chunk runs the eviction that must spare stream 1.
+            buf.receive_chunk(100 + i, 0, 1, chunk(0)).unwrap();
+        }
+        let done = buf.receive_chunk(1, 6, 7, chunk(6)).unwrap();
+        assert_eq!(done, Some(vec![0, 1, 2, 3, 4, 5, 6]));
+    }
+
+    /// A chunk that itself took longer than `STREAM_TTL` does not evict its own
+    /// stream.
+    #[test]
+    fn very_late_chunk_does_not_evict_its_own_stream() {
+        let mut buf = ReassemblyBuffer::new();
+        buf.receive_chunk(1, 0, 2, chunk(1)).unwrap();
+        buf.age(STREAM_TTL * 3);
+        let done = buf.receive_chunk(1, 1, 2, chunk(2)).unwrap();
+        assert_eq!(done, Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn expired_stream_is_reported_once_then_ignored() {
+        let mut buf = ReassemblyBuffer::new();
+        buf.receive_chunk(1, 0, 4, chunk(1)).unwrap();
+        buf.age(STREAM_TTL);
+        buf.receive_chunk(2, 0, 2, chunk(1)).unwrap(); // evicts stream 1
+
+        let err = buf.receive_chunk(1, 1, 4, chunk(2)).unwrap_err();
+        assert!(matches!(err, StreamError::Expired { stream_id: 1 }));
+        // The caller may clean up after an error; that must not make the next
+        // chunk look like a new stream.
+        buf.remove_stream(1);
+        assert!(buf.receive_chunk(1, 2, 4, chunk(3)).unwrap().is_none());
+        assert!(buf.receive_chunk(1, 3, 4, chunk(4)).unwrap().is_none());
+        assert!(!buf.streams.contains_key(&1), "late chunks opened a stream");
+        assert!(buf.expired.is_empty(), "the last chunk ends the record");
+
+        // The stream that stayed active is unaffected.
+        let done = buf.receive_chunk(2, 1, 2, chunk(2)).unwrap();
+        assert_eq!(done, Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn expired_stream_id_can_be_reused_from_chunk_zero() {
+        let mut buf = ReassemblyBuffer::new();
+        buf.receive_chunk(1, 0, 3, chunk(9)).unwrap();
+        buf.age(STREAM_TTL);
+        buf.receive_chunk(2, 0, 1, chunk(0)).unwrap(); // evicts stream 1
+        buf.receive_chunk(1, 0, 2, chunk(1)).unwrap();
+        let done = buf.receive_chunk(1, 1, 2, chunk(2)).unwrap();
+        assert_eq!(done, Some(vec![1, 2]));
+    }
+
+    /// Abandoned streams still give their slots back, and the record of them
+    /// stays bounded.
+    #[test]
+    fn stale_streams_free_their_slots() {
+        let mut buf = ReassemblyBuffer::new();
+        for round in 0..20u32 {
+            for i in 0..MAX_CONCURRENT_STREAMS as u32 {
+                buf.receive_chunk(round * 100 + i, 0, 2, chunk(1)).unwrap();
+            }
+            buf.age(STREAM_TTL);
+        }
+        assert!(buf.expired.len() <= MAX_EXPIRED_STREAMS);
     }
 
     #[cfg(all(feature = "net", not(target_family = "wasm")))]

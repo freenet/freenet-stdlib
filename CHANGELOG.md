@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Chunked transfers that take longer than 60 seconds are no longer lost. The
+  reassembly buffer (Rust and TypeScript) now drops a stream only when no chunk
+  of it has arrived for 60 seconds, not 60 seconds after it began. The node uses
+  the same buffer for uploads, so slow uploads need a node built with this
+  version.
+- A transfer that does expire is now reported, once: its next chunk returns the
+  new `StreamError::Expired` (TypeScript: throws a `StreamError`), and the rest
+  of it is ignored. Before, late chunks opened a new stream that could never
+  complete, and nobody was told. Code that matches `StreamError` exhaustively
+  needs an arm for the new variant.
+- Native `WebApi`:
+  - `send()` no longer hangs while responses are unread. Up to 64 unread
+    responses (or 64 MiB) are held for the caller; beyond that the client stops
+    reading the socket, as before.
+  - `recv()`, `recv_stream()` and `send()` no longer hang when the connection
+    closes in the middle of a streamed response.
+  - Dropping a `WsStreamHandle` before its stream ends no longer closes the
+    connection later. The rest of that stream is discarded.
+  - As a `Sink`, it no longer uses a full CPU core while its request channel is
+    full (#141), and `feed`, `send_all` and `forward` no longer hang.
+
 ## [0.12.4]
 
 ### Added — per-contract client unsubscribe
