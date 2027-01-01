@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Fixed (TypeScript client)
+
+- Reconnecting with the same `URL` object works. `FreenetWsApi` added its query
+  parameters to the caller's URL, so the second connection sent each of them
+  twice and the node refused it with HTTP 400. The URL is no longer modified.
+- An error for a request that already settled or timed out no longer fails every
+  other pending request. Errors that name no contract requested on the connection
+  still do, and so do errors that name only a missing related contract, which is
+  not the contract that failed. Such an error was also attributed to a pending
+  request for the related contract, leaving the failed `put()` or `update()` to
+  time out.
+- When one response settles several concurrent `put()`s for a contract, a further
+  response for it can no longer settle a pending `put()` of another contract.
+- A `ResponseHandler` callback that throws no longer leaves the matching promise
+  waiting for its timeout. The exception still reaches `window.onerror` in
+  browsers (through `reportError`); elsewhere it is logged with `console.error`
+  instead of escaping from the socket's event listener.
+- A request made on a closing or closed connection rejects at once instead of
+  after 30 seconds. `disconnect()` on such a connection does nothing.
+
 ## [0.12.4]
 
 ### Added — per-contract client unsubscribe

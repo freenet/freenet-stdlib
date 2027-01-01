@@ -27,22 +27,26 @@ import {
   SubscribeResponseT,
   UnsubscribeResponseT,
   ErrorT,
+  StreamChunkT,
 } from "../src/host-response";
 import {
   ContractContainer,
   ContractKey,
   DelegateResponse,
+  DisconnectRequest,
   GetRequest,
   GetResponse,
   HostError,
   FreenetWsApi,
   PutRequest,
+  PutResponse,
   ResponseHandler,
   StateUpdate,
   SubscribeRequest,
   UnsubscribeRequest,
   UpdateData,
   UpdateRequest,
+  UpdateResponse,
   WasmContractV1,
 } from "../src";
 import { ContractType } from "../src/common/contract-type";
@@ -940,5 +944,343 @@ describe("known limitation: same-key requests are indistinguishable", () => {
       .clients()
       .forEach((c) => c.send(getResponseFor(KEY_B, [0x02])));
     expect((await other).state).toEqual([0x02]);
+  });
+});
+
+/**
+ * Failures that used to spread past the one request, or the one connection,
+ * they belonged to.
+ */
+describe("failure containment", () => {
+  const CONTAIN_WS_URL = "ws://localhost:1244/contract/command/";
+  let server: Server;
+  let socketUrls: string[];
+  let errorLog: jest.SpyInstance;
+
+  beforeEach(() => {
+    socketUrls = [];
+    server = new Server(CONTAIN_WS_URL);
+    server.on("connection", (socket) => socketUrls.push(socket.url));
+    errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    errorLog.mockRestore();
+    server.clients().forEach((c) => c.close());
+    server.close();
+  });
+
+  async function connect(
+    overrides: Partial<ResponseHandler> = {}
+  ): Promise<FreenetWsApi> {
+    const api = new FreenetWsApi(new URL(CONTAIN_WS_URL), makeHandler(overrides));
+    await settle();
+    return api;
+  }
+
+  function send(data: ArrayBuffer): void {
+    server.clients().forEach((c) => c.send(data));
+  }
+
+  /** Puts KEY_A and lets it reach REQUEST_TIMEOUT_MS unanswered. */
+  async function timeOutPutA(api: FreenetWsApi): Promise<void> {
+    jest.useFakeTimers();
+    const abandoned = api.put(putRequestFor(KEY_A)).catch((e: Error) => e);
+    jest.advanceTimersByTime(31_000);
+    expect(((await abandoned) as Error).message).toEqual("Request timeout");
+    jest.useRealTimers();
+  }
+
+  test("reconnecting with the same URL object sends each parameter once", async () => {
+    const url = new URL(CONTAIN_WS_URL);
+    new FreenetWsApi(url, makeHandler(), "first");
+    new FreenetWsApi(url, makeHandler(), "second");
+    await settle();
+
+    // The node rejects a repeated query parameter with HTTP 400.
+    expect(url.href).toEqual(CONTAIN_WS_URL);
+    const params = socketUrls.map((u) => new URL(u).searchParams);
+    expect(params.map((p) => p.getAll("authToken"))).toEqual([
+      ["first"],
+      ["second"],
+    ]);
+    expect(params.map((p) => p.getAll("encodingProtocol"))).toEqual([
+      ["flatbuffers"],
+      ["flatbuffers"],
+    ]);
+  });
+
+  test("parameters already in the caller's URL are replaced, not repeated", async () => {
+    const url = new URL(CONTAIN_WS_URL);
+    url.searchParams.set("authToken", "stale");
+    url.searchParams.set("encodingProtocol", "native");
+    url.searchParams.set("other", "kept");
+    new FreenetWsApi(url, makeHandler(), "fresh");
+    await settle();
+
+    const params = new URL(socketUrls[0]).searchParams;
+    expect(params.getAll("authToken")).toEqual(["fresh"]);
+    expect(params.getAll("encodingProtocol")).toEqual(["flatbuffers"]);
+    expect(params.getAll("other")).toEqual(["kept"]);
+  });
+
+  test("a late error for a timed-out request leaves other requests alone", async () => {
+    const onErr = jest.fn();
+    const api = await connect({ onErr });
+    await timeOutPutA(api);
+
+    const putB = api.put(putRequestFor(KEY_B));
+    const late = `put error for contract ${ENCODED_A}, reason: timeout`;
+    send(errorResponse(late));
+
+    expect(await statusOf(putB)).toEqual("pending");
+    expect(onErr).toHaveBeenCalledWith({ cause: late }); // still reported
+    send(putResponseFor(KEY_B));
+    expect((await putB).key.encode()).toEqual(ENCODED_B);
+  });
+
+  test("a second error for same-key requests leaves other requests alone", async () => {
+    const api = await connect();
+    const updates = [1, 2].map(() =>
+      api.update(updateRequestFor(KEY_A)).catch((e: Error) => e)
+    );
+    const putB = api.put(putRequestFor(KEY_B));
+
+    const refusal = `update error for contract ${ENCODED_A}, reason: refused`;
+    send(errorResponse(refusal)); // settles both updates
+    for (const u of updates) expect(await u).toBeInstanceOf(Error);
+    send(errorResponse(refusal)); // the second update's own answer
+
+    expect(await statusOf(putB)).toEqual("pending");
+  });
+
+  test("an error naming no contract fails everything even after a timeout", async () => {
+    const api = await connect();
+    await timeOutPutA(api);
+
+    const putB = api.put(putRequestFor(KEY_B)).catch((e: Error) => e);
+    send(errorResponse("internal node error"));
+    expect(((await putB) as Error).message).toEqual("internal node error");
+  });
+
+  test("an error naming a contract never requested fails everything", async () => {
+    const api = await connect();
+
+    // The host recomputes a put's key, so this may well be about put B.
+    const putB = api.put(putRequestFor(KEY_B)).catch((e: Error) => e);
+    send(errorResponse(`put error for contract ${ENCODED_A}, reason: refused`));
+    expect(await putB).toBeInstanceOf(Error);
+  });
+
+  // `ContractError::MissingRelated` names the dependency, not the contract whose
+  // put or update failed, so neither a settled nor a pending request for the
+  // dependency may claim the error.
+  const missingA =
+    `error while executing operation in the network: UPDATE failed: ` +
+    `missing related contract: ${ENCODED_A}`;
+
+  test("a missing dependency requested earlier still fails the update", async () => {
+    const api = await connect();
+    const getA = api.get(new GetRequest(new ContractKey(KEY_A), false));
+    send(getResponseFor(KEY_A, [1]));
+    await getA;
+
+    const updateB = api.update(updateRequestFor(KEY_B)).catch((e: Error) => e);
+    send(errorResponse(missingA));
+    expect(((await statusOf(updateB)) as Error).message).toEqual(missingA);
+  });
+
+  test("a missing dependency still being fetched does not hide the failure", async () => {
+    const api = await connect();
+    const getA = api
+      .get(new GetRequest(new ContractKey(KEY_A), false))
+      .catch((e: Error) => e);
+    const putB = api.put(putRequestFor(KEY_B)).catch((e: Error) => e);
+    send(errorResponse(missingA));
+    expect(((await statusOf(putB)) as Error).message).toEqual(missingA);
+    expect(await statusOf(getA)).toBeInstanceOf(Error);
+  });
+
+  test("an error naming both contract and dependency fails only the contract", async () => {
+    const api = await connect();
+    const getA = api.get(new GetRequest(new ContractKey(KEY_A), false));
+    const updateB = api.update(updateRequestFor(KEY_B)).catch((e: Error) => e);
+    send(
+      errorResponse(
+        `update error for contract ${ENCODED_B}, reason: missing related contract: ${ENCODED_A}`
+      )
+    );
+    expect(await statusOf(updateB)).toBeInstanceOf(Error);
+    expect(await statusOf(getA)).toEqual("pending");
+    send(getResponseFor(KEY_A, [1]));
+    await getA;
+  });
+
+  test("only the most recently requested contracts are remembered", async () => {
+    const api = await connect();
+    for (const key of [KEY_A, KEY_B, KEY_A]) {
+      const get = api.get(new GetRequest(new ContractKey(key), false));
+      send(getResponseFor(key, [1]));
+      await get;
+    }
+    // With A, one more than the 1024 kept: B, now the oldest, is forgotten.
+    const others = Array.from({ length: 1023 }, (_, i) => {
+      const id = new Uint8Array(32).fill(1);
+      id.set([i >> 8, i & 0xff]);
+      return api
+        .get(new GetRequest(new ContractKey(id), false))
+        .catch((e: Error) => e);
+    });
+
+    send(errorResponse(`failed to get contract ${ENCODED_A}, reason: late`));
+    expect(await statusOf(Promise.race(others))).toEqual("pending");
+
+    send(errorResponse(`failed to get contract ${ENCODED_B}, reason: late`));
+    for (const o of await Promise.all(others)) expect(o).toBeInstanceOf(Error);
+  });
+
+  test("one answered put leaves the lone-put fall-back in place", async () => {
+    const api = await connect();
+    const putA = api.put(putRequestFor(KEY_A));
+    send(putResponseFor(KEY_A));
+    await putA;
+
+    const putB = api.put(putRequestFor(KEY_B));
+    send(putResponseFor(KEY_C)); // the host computed another key for B
+    expect((await putB).key.encode()).toEqual(base58.encode(KEY_C));
+  });
+
+  test("the second answer to two same-key puts does not settle another put", async () => {
+    const api = await connect();
+
+    const first = api.put(putRequestFor(KEY_A));
+    const second = api.put(putRequestFor(KEY_A));
+    const putB = api.put(putRequestFor(KEY_B));
+
+    send(putResponseFor(KEY_A)); // settles both
+    await Promise.all([first, second]);
+    send(putResponseFor(KEY_A)); // B is now the only put in flight
+
+    expect(await statusOf(putB)).toEqual("pending");
+    send(putResponseFor(KEY_B));
+    expect((await putB).key.encode()).toEqual(ENCODED_B);
+  });
+
+  test("a handler callback that throws does not strand the request", async () => {
+    const boom = () => {
+      throw new Error("handler bug");
+    };
+    const api = await connect({
+      onContractPut: boom,
+      onContractGet: boom,
+      onContractUpdate: boom,
+      onContractNotFound: boom,
+      onSubscribeResponse: boom,
+      onUnsubscribeResponse: boom,
+      onErr: boom,
+    });
+    const key = new ContractKey(KEY_A);
+
+    const put = api.put(putRequestFor(KEY_A));
+    send(putResponseFor(KEY_A));
+    expect(((await statusOf(put)) as PutResponse).key.encode()).toEqual(ENCODED_A);
+
+    const get = api.get(new GetRequest(key, false));
+    send(getResponseFor(KEY_A, [1]));
+    expect(((await statusOf(get)) as GetResponse).state).toEqual([1]);
+
+    const update = api.update(updateRequestFor(KEY_A));
+    send(
+      contractResponse(
+        ContractResponseType.UpdateResponse,
+        new UpdateResponseT(keyT(KEY_A), [1])
+      )
+    );
+    expect(((await statusOf(update)) as UpdateResponse).summary).toEqual([1]);
+
+    const missing = api.get(new GetRequest(key, false));
+    send(
+      contractResponse(
+        ContractResponseType.NotFound,
+        new NotFoundT(new ContractInstanceIdT(Array.from(KEY_A)))
+      )
+    );
+    expect(await statusOf(missing)).toBeInstanceOf(Error);
+
+    const subscribe = api.subscribe(new SubscribeRequest(key));
+    send(subscribeResponseFor(KEY_A, true));
+    expect(await statusOf(subscribe)).toBeUndefined();
+
+    const unsubscribe = api.unsubscribe(new UnsubscribeRequest(key));
+    send(unsubscribeResponseFor(KEY_A, true));
+    expect(await statusOf(unsubscribe)).toEqual(true);
+
+    const failed = api.get(new GetRequest(key, false));
+    send(errorResponse(`failed to get contract ${ENCODED_A}, reason: x`));
+    expect(await statusOf(failed)).toBeInstanceOf(Error);
+
+    expect(errorLog).toHaveBeenCalledTimes(7);
+  });
+
+  test("a callback exception still reaches the browser's error handlers", async () => {
+    const bug = new Error("handler bug");
+    const reportError = jest.fn();
+    (globalThis as any).reportError = reportError;
+    try {
+      await connect({
+        onOpen: () => {
+          throw bug;
+        },
+      });
+    } finally {
+      delete (globalThis as any).reportError;
+    }
+    expect(reportError).toHaveBeenCalledWith(bug);
+  });
+
+  test("a callback that throws on a chunked response is not a stream error", async () => {
+    const onErr = jest.fn();
+    const api = await connect({
+      onErr,
+      onContractGet: () => {
+        throw new Error("handler bug");
+      },
+    });
+
+    const get = api.get(new GetRequest(new ContractKey(KEY_A), false));
+    const whole = Array.from(new Uint8Array(getResponseFor(KEY_A, [7])));
+    const chunk = new HostResponseT(
+      HostResponseType.StreamChunk,
+      new StreamChunkT(1, 0, 1, whole)
+    );
+    const fbb = new flatbuffers.Builder(1024);
+    fbb.finish(chunk.pack(fbb));
+    send(new Uint8Array(fbb.asUint8Array()).buffer);
+
+    expect(((await statusOf(get)) as GetResponse).state).toEqual([7]);
+    expect(onErr).not.toHaveBeenCalled();
+  });
+
+  test("a request on a closing or closed socket rejects at once", async () => {
+    const api = await connect();
+    const ws = (api as any).ws as WebSocket;
+    // Browsers and the `ws` package both drop such a send without throwing;
+    // mock-socket throws, so it is replaced to match them.
+    const sent = jest.spyOn(ws, "send").mockImplementation(() => {});
+    const attempt = () =>
+      statusOf(api.get(new GetRequest(new ContractKey(KEY_A), false)));
+
+    ws.close();
+    expect(ws.readyState).toBe(2);
+    expect(((await attempt()) as Error).message).toMatch(/request not sent/);
+
+    await settle();
+    expect(ws.readyState).toBe(3);
+    expect(((await attempt()) as Error).message).toMatch(/request not sent/);
+
+    // Nothing left to disconnect from, so this is not a failure.
+    await api.disconnect(new DisconnectRequest("bye"));
+    expect(sent).not.toHaveBeenCalled();
   });
 });
