@@ -31,7 +31,7 @@ ml-kem = { version = "=0.3.4", default-features = false, features = ["hazmat", "
 serde = { version = "1.0.185", default-features = false, features = ["alloc"], optional = true }
 sha3 = { version = "0.12", default-features = false }
 slh-dsa = { version = "=0.2.0", default-features = false, features = ["zeroize"], optional = true }
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
