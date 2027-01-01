@@ -1,16 +1,23 @@
 use std::{
-    borrow::Cow, collections::HashMap, collections::VecDeque, future::Future, pin::Pin, task::Poll,
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
+    pin::Pin,
+    task::{ready, Poll},
 };
 
 use super::{
     client_events::{ClientError, ClientRequest, ErrorKind, HostResponse},
-    streaming::WsStreamHandle,
+    streaming::{
+        ReassemblyBuffer, StreamError, WsStreamHandle, WsStreamSender, CHUNK_SIZE,
+        MAX_CONCURRENT_STREAMS, MAX_TOTAL_CHUNKS,
+    },
     Error, HostResult,
 };
 use futures::{stream::FuturesUnordered, Sink, SinkExt, Stream, StreamExt};
 use tokio::{
     net::TcpStream,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, error::SendError, OwnedPermit, Receiver, Sender},
 };
 use tokio_tungstenite::{
     tungstenite::{
@@ -22,11 +29,39 @@ use tokio_tungstenite::{
 
 type Connection = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// A wait for room in the request channel.
+type Reservation = Pin<
+    Box<dyn Future<Output = Result<OwnedPermit<ClientRequest<'static>>, SendError<()>>> + Send>,
+>;
+
+/// How many responses the connection task holds for a caller that is not
+/// reading them. At this limit it stops reading the socket, so a slow reader
+/// still slows the node down.
+///
+/// While it is not reading, a caller waiting for the rest of a stream would wait
+/// for ever. That takes this many other responses between the chunks of one
+/// stream, and the node sends the chunks of a stream back to back.
+const MAX_UNDELIVERED_RESPONSES: usize = 64;
+
+/// The same limit by serialized size. It is checked before each read, so the
+/// last response can go over it.
+const MAX_UNDELIVERED_BYTES: usize = MAX_TOTAL_CHUNKS as usize * CHUNK_SIZE;
+
 pub struct WebApi {
     request_tx: Sender<ClientRequest<'static>>,
     response_rx: Receiver<HostResult>,
     stream_rx: Receiver<WsStreamHandle>,
+    /// How many responses have been taken from `response_rx`.
+    responses_taken: u64,
+    /// A stream taken from `stream_rx` while responses that the node sent before
+    /// it were still to come. They go first.
+    held_stream: Option<WsStreamHandle>,
+    /// Requests accepted by the `Sink` side and not yet in `request_tx`.
     queue: VecDeque<ClientRequest<'static>>,
+    /// The `Sink` side's wait for room in `request_tx`, if it is waiting. It can
+    /// hold the channel's only slot, so anything else that sends on `request_tx`
+    /// has to flush first, or it would wait for a slot that is never released.
+    reservation: Option<Reservation>,
     pending_streams: FuturesUnordered<Pin<Box<dyn Future<Output = HostResult> + Send>>>,
 }
 
@@ -54,9 +89,9 @@ impl Stream for WebApi {
 
         // Poll regular responses.
         //
-        // A closed response channel is not terminal on its own:
-        // `request_handler` drops both senders together, so a `WsStreamHandle`
-        // it queued beforehand can still be waiting in `stream_rx`, and
+        // A closed response channel is not terminal on its own: a
+        // `WsStreamHandle` that `request_handler` queued before it ended can
+        // still be waiting in `stream_rx`, and
         // assemblies may still be in flight. Returning `None` here discarded a
         // complete streamed response. Carry this poll's verdict down to the
         // stream arm instead, which ends the stream on the full joint
@@ -70,39 +105,48 @@ impl Stream for WebApi {
         // AND drained, observed atomically, and once closed nothing more can
         // arrive.
         let responses_finished = match self.response_rx.poll_recv(cx) {
-            Poll::Ready(Some(result)) => return Poll::Ready(Some(result)),
+            Poll::Ready(Some(result)) => {
+                self.responses_taken += 1;
+                return Poll::Ready(Some(result));
+            }
             Poll::Ready(None) => true,
             Poll::Pending => false,
         };
 
         // Poll stream handles and spawn assembly as a pending future.
-        match self.stream_rx.poll_recv(cx) {
-            Poll::Ready(Some(handle)) => {
-                let fut = Box::pin(async move {
-                    let complete = handle
-                        .assemble()
-                        .await
-                        .map_err(|e| ClientError::from(format!("{e}")))?;
-                    let inner: HostResult = bincode::deserialize(&complete)
-                        .map_err(|e| ClientError::from(format!("{e}")))?;
-                    inner
-                });
-                self.pending_streams.push(fut);
-                cx.waker().wake_by_ref();
-                Poll::Pending
+        let mut streams_finished = false;
+        if self.held_stream.is_none() {
+            match self.stream_rx.poll_recv(cx) {
+                Poll::Ready(Some(handle)) => self.held_stream = Some(handle),
+                Poll::Ready(None) => streams_finished = true,
+                Poll::Pending => {}
             }
-            // End the stream only when there is nothing left anywhere: no
-            // queued handle, no assembly in flight, and no more responses
-            // coming. Without the response conjunct a live connection whose
-            // response channel merely happened to be empty would be reported as
-            // ended, which is what the stream arm of `recv()` guards against.
-            // This is the only way the stream can terminate, so every part of
-            // the condition matters.
-            Poll::Ready(None) if self.pending_streams.is_empty() && responses_finished => {
-                Poll::Ready(None)
-            }
-            _ => Poll::Pending,
         }
+        // A stream that is not due waits for a response, whose arrival wakes us.
+        if let Some(handle) = self.take_due_stream(responses_finished) {
+            let fut = Box::pin(async move {
+                let complete = handle
+                    .assemble()
+                    .await
+                    .map_err(|e| ClientError::from(format!("{e}")))?;
+                let inner: HostResult = bincode::deserialize(&complete)
+                    .map_err(|e| ClientError::from(format!("{e}")))?;
+                inner
+            });
+            self.pending_streams.push(fut);
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        // End the stream only when there is nothing left anywhere: no queued
+        // handle, no assembly in flight, and no more responses coming. Without
+        // the response conjunct a live connection whose response channel merely
+        // happened to be empty would be reported as ended, which is what the
+        // stream arm of `recv()` guards against. This is the only way the
+        // stream can terminate, so every part of the condition matters.
+        if streams_finished && responses_finished && self.pending_streams.is_empty() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
     }
 }
 
@@ -111,13 +155,12 @@ impl Sink<ClientRequest<'static>> for WebApi {
 
     fn poll_ready(
         self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        if self.queue.is_empty() {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
-        }
+        // Ready once the previous item is out of the queue. Flushing is what
+        // moves it on and registers the waker; callers such as `feed` and
+        // `forward` do not flush between items themselves.
+        self.poll_flush(cx)
     }
 
     fn start_send(
@@ -132,17 +175,18 @@ impl Sink<ClientRequest<'static>> for WebApi {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        while let Some(item) = self.queue.pop_front() {
-            match self.request_tx.try_send(item) {
-                Ok(()) => continue,
-                Err(mpsc::error::TrySendError::Full(item)) => {
-                    self.queue.push_front(item);
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Poll::Ready(Err(ErrorKind::ChannelClosed.into()));
-                }
+        let this = &mut *self;
+        while !this.queue.is_empty() {
+            let reservation = this
+                .reservation
+                .get_or_insert_with(|| Box::pin(this.request_tx.clone().reserve_owned()));
+            let permit = ready!(reservation.as_mut().poll(cx));
+            this.reservation = None;
+            let Ok(permit) = permit else {
+                return Poll::Ready(Err(ErrorKind::ChannelClosed.into()));
+            };
+            if let Some(item) = this.queue.pop_front() {
+                permit.send(item);
             }
         }
         Poll::Ready(Ok(()))
@@ -160,7 +204,7 @@ impl WebApi {
     pub fn start(connection: Connection) -> Self {
         let (request_tx, request_rx) = mpsc::channel(1);
         let (response_tx, response_rx) = mpsc::channel(1);
-        let (stream_tx, stream_rx) = mpsc::channel(super::streaming::MAX_CONCURRENT_STREAMS);
+        let (stream_tx, stream_rx) = mpsc::channel(MAX_CONCURRENT_STREAMS);
         tokio::spawn(request_handler(
             request_rx,
             response_tx,
@@ -171,7 +215,10 @@ impl WebApi {
             request_tx,
             response_rx,
             stream_rx,
+            responses_taken: 0,
+            held_stream: None,
             queue: VecDeque::new(),
+            reservation: None,
             pending_streams: FuturesUnordered::new(),
         }
     }
@@ -189,13 +236,24 @@ impl WebApi {
             request_tx,
             response_rx,
             stream_rx,
+            responses_taken: 0,
+            held_stream: None,
             queue: VecDeque::new(),
+            reservation: None,
             pending_streams: FuturesUnordered::new(),
         }
     }
 
+    /// Queue a request for the node.
+    ///
+    /// An error means that the connection has ended; [`recv()`](Self::recv)
+    /// returns the reason.
     pub async fn send(&mut self, request: ClientRequest<'static>) -> Result<(), Error> {
         tracing::debug!(?request, "sending request");
+        // Anything a cancelled `Sink` send left behind goes first.
+        SinkExt::flush(self)
+            .await
+            .map_err(|e| Error::OtherError(e.into()))?;
         self.request_tx
             .send(request)
             .await
@@ -233,10 +291,10 @@ impl WebApi {
     /// [`recv_stream()`](Self::recv_stream) and own the handle yourself.
     pub async fn recv(&mut self) -> HostResult {
         // Neither channel closing is terminal on its own. `request_handler`
-        // delivers its final `HostResult` on `response_tx` and only *then*
-        // returns, which drops both senders, so from the caller's side the
-        // buffered response and the closure of the stream channel become ready
-        // at the same instant. Treating whichever arm won as authoritative
+        // closes the stream channel and then delivers its remaining responses
+        // and its final `HostResult` on `response_tx`, so from the caller's side
+        // a buffered response and the closure of the stream channel can be ready
+        // at the same time. Treating whichever arm won as authoritative
         // discarded the other one's pending value: roughly half the time the
         // caller got a generic "comm channel between client/host closed"
         // instead of the real error the handler had just queued. Report a
@@ -248,9 +306,11 @@ impl WebApi {
         // queued handle to buffer its whole payload in the unbounded chunk
         // channel while never being delivered. Both `None` branches below mean
         // neither polling order can LOSE a value, so ordering is not worth
-        // paying that price for. It does still decide delivery order when both
-        // a response and a handle are ready, which is nondeterministic and
-        // which `recv()` has never promised either way.
+        // paying that price for. Non-streamed responses that the node sent before
+        // a stream are always returned before it (`held_stream`): many can be
+        // unread, and a client that keeps the latest state must not end up with
+        // an old one. Polling order does still decide whether a stream or a
+        // response sent after it comes first, which `recv()` has never promised.
         //
         // Known residual, pre-existing and not addressed here: if a handle is
         // queued whose chunk sender already died, it assembles to
@@ -264,30 +324,40 @@ impl WebApi {
         // once `stream_rx` fills, `try_send` falls back to transparent
         // reassembly, so starved handles cost memory but lose nothing. Worth
         // revisiting if the two paths are ever unified.
-        tokio::select! {
-            res = self.response_rx.recv() => {
-                match res {
-                    Some(res) => res,
-                    None => {
-                        let handle = self
-                            .stream_rx
-                            .recv()
-                            .await
-                            .ok_or_else(|| ClientError::from(ErrorKind::ChannelClosed))?;
-                        Self::assemble_stream(handle).await
+        loop {
+            if let Some(handle) = self.take_due_stream(false) {
+                return Self::assemble_stream(handle).await;
+            }
+            tokio::select! {
+                res = self.response_rx.recv() => {
+                    if let Some(res) = res {
+                        self.responses_taken += 1;
+                        return res;
                     }
+                    let handle = self.recv_stream().await.map_err(|_| ErrorKind::ChannelClosed)?;
+                    return Self::assemble_stream(handle).await;
+                }
+                handle = self.stream_rx.recv(), if self.held_stream.is_none() => {
+                    if handle.is_some() {
+                        self.held_stream = handle;
+                        continue;
+                    }
+                    let res = self.response_rx.recv().await.ok_or(ErrorKind::ChannelClosed)?;
+                    self.responses_taken += 1;
+                    return res;
                 }
             }
-            handle = self.stream_rx.recv() => {
-                match handle {
-                    Some(handle) => Self::assemble_stream(handle).await,
-                    None => self
-                        .response_rx
-                        .recv()
-                        .await
-                        .ok_or_else(|| ClientError::from(ErrorKind::ChannelClosed))?,
-                }
-            }
+        }
+    }
+
+    /// Take the held stream if every response sent before it has been taken, or
+    /// if no more responses can come.
+    fn take_due_stream(&mut self, responses_finished: bool) -> Option<WsStreamHandle> {
+        let held = self.held_stream.as_ref()?;
+        if responses_finished || held.responses_before <= self.responses_taken {
+            self.held_stream.take()
+        } else {
+            None
         }
     }
 
@@ -310,18 +380,23 @@ impl WebApi {
     /// [`WsStreamHandle::assemble()`] to wait for the complete payload.
     ///
     /// Only returns when the server sends a `StreamHeader`; non-streamed
-    /// responses are delivered through [`recv()`](Self::recv).
+    /// responses are delivered through [`recv()`](Self::recv). It does not wait
+    /// for those, so a stream can be returned before older unread responses.
     ///
     /// # Important
     ///
     /// `recv_stream()` and [`recv()`](Self::recv) both consume from the internal
     /// stream channel. See [`recv()`](Self::recv) for details.
     pub async fn recv_stream(&mut self) -> Result<WsStreamHandle, Error> {
+        if let Some(handle) = self.held_stream.take() {
+            return Ok(handle);
+        }
         self.stream_rx.recv().await.ok_or(Error::ChannelClosed)
     }
 
     #[doc(hidden)]
-    pub async fn disconnect(self, cause: impl Into<Cow<'static, str>>) {
+    pub async fn disconnect(mut self, cause: impl Into<Cow<'static, str>>) {
+        let _ = SinkExt::flush(&mut self).await;
         let _ = self
             .request_tx
             .send(ClientRequest::Disconnect {
@@ -331,16 +406,73 @@ impl WebApi {
     }
 }
 
+/// Responses read from the socket that the caller has not taken yet.
+#[derive(Default)]
+struct Undelivered {
+    /// Each response with its serialized size.
+    responses: VecDeque<(HostResult, usize)>,
+    bytes: usize,
+    /// How many responses were ever pushed.
+    pushed: u64,
+}
+
+impl Undelivered {
+    fn push(&mut self, response: HostResult, size: usize) {
+        self.bytes += size;
+        self.pushed += 1;
+        self.responses.push_back((response, size));
+    }
+
+    fn pop(&mut self) -> Option<HostResult> {
+        let (response, size) = self.responses.pop_front()?;
+        self.bytes -= size;
+        Some(response)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.responses.is_empty()
+    }
+
+    fn is_full(&self) -> bool {
+        self.responses.len() >= MAX_UNDELIVERED_RESPONSES || self.bytes >= MAX_UNDELIVERED_BYTES
+    }
+}
+
+/// The receiving half of the connection task's state.
+struct Incoming {
+    undelivered: Undelivered,
+    stream_tx: Sender<WsStreamHandle>,
+    stream_senders: HashMap<u32, WsStreamSender>,
+    /// Streams whose handle is gone before their last chunk. Their remaining
+    /// chunks are discarded; an entry goes away with the stream's last chunk.
+    abandoned: HashSet<u32>,
+    /// Streams without a `StreamHeader`.
+    reassembly: ReassemblyBuffer,
+}
+
+impl Incoming {
+    fn new(stream_tx: Sender<WsStreamHandle>) -> Self {
+        Self {
+            undelivered: Undelivered::default(),
+            stream_tx,
+            stream_senders: HashMap::new(),
+            abandoned: HashSet::new(),
+            reassembly: ReassemblyBuffer::new(),
+        }
+    }
+}
+
 async fn request_handler(
     mut request_rx: Receiver<ClientRequest<'static>>,
-    mut response_tx: Sender<HostResult>,
+    response_tx: Sender<HostResult>,
     stream_tx: Sender<WsStreamHandle>,
     mut conn: Connection,
 ) {
-    let mut reassembly = super::streaming::ReassemblyBuffer::new();
-    let mut stream_senders: HashMap<u32, super::streaming::WsStreamSender> = HashMap::new();
+    let mut incoming = Incoming::new(stream_tx);
     let mut next_stream_id: u32 = 0;
 
+    // Never wait here for the caller to take a response: a caller that is in
+    // `send()` would be blocked too, and would never get to `recv()`.
     let error = loop {
         tokio::select! {
             req = request_rx.recv() => {
@@ -349,15 +481,20 @@ async fn request_handler(
                     Err(err) => break err,
                 }
             }
-            res = conn.next() => {
-                match process_response(
-                    &mut conn,
-                    &mut response_tx,
-                    &stream_tx,
-                    &mut stream_senders,
-                    res,
-                    &mut reassembly,
-                ).await {
+            permit = response_tx.reserve(), if !incoming.undelivered.is_empty() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(response) = incoming.undelivered.pop() {
+                            permit.send(response);
+                        }
+                    }
+                    // The `WebApi` was dropped. Nobody wants these, but requests
+                    // it sent before its final `Close` still have to go out.
+                    Err(_) => incoming.undelivered = Undelivered::default(),
+                }
+            }
+            res = conn.next(), if !incoming.undelivered.is_full() => {
+                match process_response(&mut conn, res, &mut incoming).await {
                     Ok(_) => continue,
                     Err(err) => break err,
                 }
@@ -370,14 +507,32 @@ async fn request_handler(
         Error::ConnectionClosed => ErrorKind::Disconnect.into(),
         other => ClientError::from(format!("{other}")),
     };
-    // Both senders are owned by this task and drop when it returns (in reverse
-    // declaration order, so `stream_tx` goes first — close in time, not
-    // atomically; both consumers tolerate either skew because whichever channel
-    // is still open holds a live waker). `recv()` and `poll_next` rely on that
-    // shared lifetime: each treats one channel closing as "check the other", so
-    // a `stream_tx` that outlived `response_tx` would turn a `ChannelClosed`
-    // return into an indefinite wait. Do not move either into a longer-lived
-    // task.
+    // The sends below wait until the caller has read everything before them, so
+    // first let go of whatever else the caller could be waiting for:
+    // - `stream_senders`, or a stream cut off by the closed connection would
+    //   never end and its `assemble()` would hang;
+    // - `stream_tx`, or `recv_stream()` would hang;
+    // - `request_rx`, or `send()` would hang once the request channel is full.
+    //
+    // `recv()` and `poll_next` treat one channel closing as "check the other",
+    // so `stream_tx` may close before `response_tx`, but must not outlive it:
+    // that would turn a `ChannelClosed` return into an indefinite wait. Do not
+    // move either into a longer-lived task.
+    let Incoming {
+        mut undelivered,
+        stream_tx,
+        stream_senders,
+        ..
+    } = incoming;
+    drop(stream_senders);
+    drop(stream_tx);
+    drop(request_rx);
+    drop(conn);
+    while let Some(response) = undelivered.pop() {
+        if response_tx.send(response).await.is_err() {
+            return;
+        }
+    }
     let _ = response_tx.send(Err(error)).await;
 }
 
@@ -438,28 +593,13 @@ async fn process_request(
 
 async fn process_response(
     conn: &mut Connection,
-    response_tx: &mut Sender<HostResult>,
-    stream_tx: &Sender<WsStreamHandle>,
-    stream_senders: &mut HashMap<u32, super::streaming::WsStreamSender>,
     res: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
-    reassembly: &mut super::streaming::ReassemblyBuffer,
+    incoming: &mut Incoming,
 ) -> Result<(), Error> {
     let res = res.ok_or(Error::ConnectionClosed)??;
     match res {
-        Message::Binary(binary) => {
-            handle_response_payload(&binary, response_tx, stream_tx, stream_senders, reassembly)
-                .await
-        }
-        Message::Text(text) => {
-            handle_response_payload(
-                text.as_bytes(),
-                response_tx,
-                stream_tx,
-                stream_senders,
-                reassembly,
-            )
-            .await
-        }
+        Message::Binary(binary) => handle_response_payload(&binary, incoming),
+        Message::Text(text) => handle_response_payload(text.as_bytes(), incoming),
         Message::Ping(ping) => {
             conn.send(Message::Pong(ping)).await?;
             Ok(())
@@ -470,13 +610,14 @@ async fn process_response(
     }
 }
 
-async fn handle_response_payload(
-    bytes: &[u8],
-    response_tx: &mut Sender<HostResult>,
-    stream_tx: &Sender<WsStreamHandle>,
-    stream_senders: &mut HashMap<u32, super::streaming::WsStreamSender>,
-    reassembly: &mut super::streaming::ReassemblyBuffer,
-) -> Result<(), Error> {
+fn handle_response_payload(bytes: &[u8], incoming: &mut Incoming) -> Result<(), Error> {
+    let Incoming {
+        undelivered,
+        stream_tx,
+        stream_senders,
+        abandoned,
+        reassembly,
+    } = incoming;
     let response: HostResult = bincode::deserialize(bytes)?;
     match response {
         Ok(HostResponse::StreamHeader {
@@ -484,29 +625,43 @@ async fn handle_response_payload(
             total_bytes,
             content,
         }) => {
-            // Cap open streams to prevent unbounded growth from abandoned streams
-            if stream_senders.len() >= super::streaming::MAX_CONCURRENT_STREAMS {
-                tracing::warn!("too many open stream senders, evicting one");
-                if let Some(&id) = stream_senders.keys().next() {
-                    stream_senders.remove(&id);
-                    reassembly.remove_stream(id);
-                }
-            }
-            let (handle, sender) = super::streaming::ws_stream_pair(content, total_bytes);
-            stream_senders.insert(stream_id, sender);
+            abandoned.remove(&stream_id);
+            stream_senders.remove(&stream_id);
+            let (mut handle, sender) = super::streaming::ws_stream_pair(content, total_bytes);
+            handle.responses_before = undelivered.pushed;
             match stream_tx.try_send(handle) {
-                Ok(()) => Ok(()),
+                Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Without a sender, its chunks go through ReassemblyBuffer.
                     tracing::warn!(
                         stream_id,
                         "stream_tx full, falling back to transparent reassembly"
                     );
-                    // Remove sender so subsequent chunks go through ReassemblyBuffer
-                    stream_senders.remove(&stream_id);
-                    Ok(())
+                    return Ok(());
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::ChannelClosed),
+                // The `WebApi` was dropped. Requests it sent before its final
+                // `Close` still have to go out, so this must not end the task.
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    abandoned.insert(stream_id);
+                    return Ok(());
+                }
             }
+            // Cap open streams to prevent unbounded growth from abandoned
+            // streams. Give up one whose handle is gone, if there is one.
+            if stream_senders.len() >= MAX_CONCURRENT_STREAMS {
+                let evict = stream_senders
+                    .iter()
+                    .find(|(_, sender)| sender.is_closed())
+                    .or_else(|| stream_senders.iter().next())
+                    .map(|(&id, _)| id);
+                if let Some(id) = evict {
+                    tracing::warn!(stream_id = id, "too many open streams, discarding one");
+                    stream_senders.remove(&id);
+                    abandoned.insert(id);
+                }
+            }
+            stream_senders.insert(stream_id, sender);
+            Ok(())
         }
         Ok(HostResponse::StreamChunk {
             stream_id,
@@ -518,8 +673,11 @@ async fn handle_response_payload(
             // → route chunks to the WsStreamSender for app-level streaming.
             if let Some(sender) = stream_senders.get(&stream_id) {
                 if let Err(e) = sender.send_chunk(data) {
-                    tracing::warn!(stream_id, "stream chunk send failed: {e}");
+                    tracing::debug!(stream_id, "stream handle dropped, discarding the rest: {e}");
                     stream_senders.remove(&stream_id);
+                    if index + 1 != total {
+                        abandoned.insert(stream_id);
+                    }
                     return Ok(());
                 }
                 // Drop sender on last chunk so the handle's rx closes
@@ -527,29 +685,31 @@ async fn handle_response_payload(
                     stream_senders.remove(&stream_id);
                 }
                 Ok(())
+            } else if abandoned.contains(&stream_id) {
+                if index + 1 == total {
+                    abandoned.remove(&stream_id);
+                }
+                Ok(())
             } else {
                 // No StreamHeader seen → transparent reassembly (backward compat)
-                match reassembly
-                    .receive_chunk(stream_id, index, total, data)
-                    .map_err(|e| Error::OtherError(e.into()))?
-                {
-                    Some(complete) => {
+                match reassembly.receive_chunk(stream_id, index, total, data) {
+                    Ok(Some(complete)) => {
                         let inner: HostResult = bincode::deserialize(&complete)?;
-                        response_tx
-                            .send(inner)
-                            .await
-                            .map_err(|_| Error::ChannelClosed)?;
+                        undelivered.push(inner, complete.len());
                         Ok(())
                     }
-                    None => Ok(()),
+                    Ok(None) => Ok(()),
+                    // One response is lost, but the connection is fine.
+                    Err(e @ StreamError::Expired { .. }) => {
+                        undelivered.push(Err(ClientError::from(format!("{e}"))), 0);
+                        Ok(())
+                    }
+                    Err(e) => Err(Error::OtherError(e.into())),
                 }
             }
         }
         other => {
-            response_tx
-                .send(other)
-                .await
-                .map_err(|_| Error::ChannelClosed)?;
+            undelivered.push(other, bytes.len());
             Ok(())
         }
     }
@@ -1213,5 +1373,497 @@ mod test {
         tokio::time::timeout(Duration::from_secs(5), rx).await??;
         tokio::time::timeout(Duration::from_secs(5), server_result).await???;
         Ok(())
+    }
+
+    /// Limit on any single wait below, so that a hang fails the test.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    async fn within<F: Future>(what: &str, fut: F) -> F::Output {
+        tokio::time::timeout(WAIT, fut)
+            .await
+            .unwrap_or_else(|_| panic!("{what} hung"))
+    }
+
+    /// A started client and the node's end of its WebSocket.
+    async fn connected_client() -> (WebApi, WebSocketStream<TcpStream>) {
+        let (listener, port) = bind_free_port().await;
+        let url = format!("ws://localhost:{port}/");
+        let (client, node) = tokio::join!(tokio_tungstenite::connect_async(url), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+        (WebApi::start(client.unwrap().0), node)
+    }
+
+    async fn node_sends(node: &mut WebSocketStream<TcpStream>, response: HostResult) {
+        let bytes = bincode::serialize(&response).unwrap();
+        within("the node's send", node.send(Message::Binary(bytes.into())))
+            .await
+            .unwrap();
+    }
+
+    async fn node_receives(node: &mut WebSocketStream<TcpStream>) -> ClientRequest<'static> {
+        match within("the node's receive", node.next()).await {
+            Some(Ok(Message::Binary(bytes))) => bincode::deserialize::<ClientRequest>(&bytes)
+                .unwrap()
+                .into_owned(),
+            other => panic!("expected a request, got {other:?}"),
+        }
+    }
+
+    /// A response the tests can tell apart from the others.
+    fn numbered(n: usize) -> HostResult {
+        Err(ClientError::from(format!("response {n}.")))
+    }
+
+    fn assert_numbered(response: HostResult, n: usize) {
+        let err = response.expect_err("numbered responses are errors");
+        assert!(
+            format!("{err}").contains(&format!("response {n}.")),
+            "expected response {n}, got: {err}"
+        );
+    }
+
+    fn request(n: usize) -> ClientRequest<'static> {
+        ClientRequest::Authenticate {
+            token: n.to_string(),
+        }
+    }
+
+    fn assert_request(req: ClientRequest<'static>, n: usize) {
+        match req {
+            ClientRequest::Authenticate { token } => assert_eq!(token, n.to_string()),
+            other => panic!("expected request {n}, got {other:?}"),
+        }
+    }
+
+    fn header(stream_id: u32, total_bytes: u64) -> HostResult {
+        Ok(HostResponse::StreamHeader {
+            stream_id,
+            total_bytes,
+            content: crate::client_api::client_events::StreamContent::Raw,
+        })
+    }
+
+    fn stream_chunk(stream_id: u32, index: u32, total: u32) -> HostResult {
+        Ok(HostResponse::StreamChunk {
+            stream_id,
+            index,
+            total,
+            data: bytes::Bytes::from_static(&[0xFF; 10]),
+        })
+    }
+
+    /// Give the connection task time to read what the node has sent.
+    async fn let_client_read() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    #[tokio::test]
+    async fn unread_responses_do_not_block_send() {
+        let (mut client, mut node) = connected_client().await;
+        for n in 0..4 {
+            node_sends(&mut node, numbered(n)).await;
+        }
+        let_client_read().await;
+
+        for n in 0..4 {
+            within("send()", client.send(request(n))).await.unwrap();
+        }
+        for n in 0..4 {
+            assert_request(node_receives(&mut node).await, n);
+        }
+        for n in 0..4 {
+            assert_numbered(within("recv()", client.recv()).await, n);
+        }
+    }
+
+    /// Reading resumes after the undelivered-response limit stopped it.
+    #[tokio::test]
+    async fn a_slow_reader_gets_every_response_in_order() {
+        let (mut client, mut node) = connected_client().await;
+        let count = MAX_UNDELIVERED_RESPONSES * 3;
+        for n in 0..count {
+            node_sends(&mut node, numbered(n)).await;
+        }
+        let_client_read().await;
+        for n in 0..count {
+            assert_numbered(within("recv()", client.recv()).await, n);
+        }
+    }
+
+    #[test]
+    fn undelivered_responses_are_limited_by_count_and_size() {
+        let mut undelivered = Undelivered::default();
+        for n in 0..MAX_UNDELIVERED_RESPONSES {
+            assert!(!undelivered.is_full());
+            undelivered.push(numbered(n), 1);
+        }
+        assert!(undelivered.is_full());
+        assert_numbered(undelivered.pop().unwrap(), 0);
+        assert!(!undelivered.is_full());
+
+        let mut undelivered = Undelivered::default();
+        undelivered.push(numbered(0), MAX_UNDELIVERED_BYTES);
+        assert!(undelivered.is_full());
+        undelivered.pop();
+        assert!(!undelivered.is_full());
+    }
+
+    /// The connection closes in the middle of a stream while the caller has
+    /// unread responses. Nothing the caller can wait for may hang, and the
+    /// responses and the reason still arrive.
+    #[tokio::test]
+    async fn close_mid_stream_with_unread_responses_hangs_nothing() {
+        let (mut client, mut node) = connected_client().await;
+        for n in 0..3 {
+            node_sends(&mut node, numbered(n)).await;
+        }
+        node_sends(&mut node, header(0, 20)).await;
+        node_sends(&mut node, stream_chunk(0, 0, 2)).await;
+        node.close(None).await.unwrap();
+        let_client_read().await;
+
+        let handle = within("recv_stream()", client.recv_stream()).await.unwrap();
+        let err = within("assemble()", handle.assemble()).await.unwrap_err();
+        assert!(matches!(err, StreamError::Truncated { .. }), "got {err}");
+        assert!(within("recv_stream()", client.recv_stream()).await.is_err());
+        for n in 0..3 {
+            assert!(within("send()", client.send(request(n))).await.is_err());
+        }
+
+        for n in 0..3 {
+            assert_numbered(within("recv()", client.recv()).await, n);
+        }
+        let reason = within("recv()", client.recv()).await.unwrap_err();
+        assert!(
+            matches!(reason.kind(), ErrorKind::Disconnect),
+            "got {reason}"
+        );
+        let closed = within("recv()", client.recv()).await.unwrap_err();
+        assert!(
+            matches!(closed.kind(), ErrorKind::ChannelClosed),
+            "got {closed}"
+        );
+    }
+
+    /// Responses 0 to 9, then response 10 as a stream.
+    async fn node_sends_ten_and_a_stream(node: &mut WebSocketStream<TcpStream>) {
+        for n in 0..10 {
+            node_sends(node, numbered(n)).await;
+        }
+        let data = bincode::serialize(&numbered(10)).unwrap();
+        node_sends(node, header(0, data.len() as u64)).await;
+        let chunk = HostResponse::StreamChunk {
+            stream_id: 0,
+            index: 0,
+            total: 1,
+            data: data.into(),
+        };
+        node_sends(node, Ok(chunk)).await;
+        let_client_read().await;
+    }
+
+    /// A streamed response must not overtake older unread ones, or a client that
+    /// keeps the latest state ends up with an old one.
+    #[tokio::test]
+    async fn recv_returns_a_stream_after_the_responses_before_it() {
+        let (mut client, mut node) = connected_client().await;
+        node_sends_ten_and_a_stream(&mut node).await;
+        for n in 0..=10 {
+            assert_numbered(within("recv()", client.recv()).await, n);
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_next_returns_a_stream_after_the_responses_before_it() {
+        // Several rounds: whether a stream can overtake depends on timing.
+        for _ in 0..5 {
+            let (mut client, mut node) = connected_client().await;
+            node_sends_ten_and_a_stream(&mut node).await;
+            for n in 0..=10 {
+                assert_numbered(within("next()", client.next()).await.unwrap(), n);
+            }
+        }
+    }
+
+    /// `recv_stream()` skips unread responses, also for a stream that `recv()`
+    /// has already set aside.
+    #[tokio::test]
+    async fn recv_stream_does_not_wait_for_unread_responses() {
+        let (mut client, mut node) = connected_client().await;
+        node_sends_ten_and_a_stream(&mut node).await;
+        while client.held_stream.is_none() {
+            within("recv()", client.recv()).await.unwrap_err();
+        }
+        within("recv_stream()", client.recv_stream()).await.unwrap();
+    }
+
+    /// At the limit the client stops reading the socket, so that a slow reader
+    /// slows the node down. Taking one response starts it again.
+    #[tokio::test]
+    async fn the_socket_is_not_read_while_too_many_responses_are_unread() {
+        let (mut client, mut node) = connected_client().await;
+        // One more than the limit, for the slot in the response channel.
+        for n in 0..=MAX_UNDELIVERED_RESPONSES {
+            node_sends(&mut node, numbered(n)).await;
+        }
+        node_sends(&mut node, header(0, 20)).await;
+        let early = tokio::time::timeout(Duration::from_millis(300), client.recv_stream()).await;
+        assert!(early.is_err(), "the client read past the limit");
+        assert_numbered(within("recv()", client.recv()).await, 0);
+        within("recv_stream()", client.recv_stream()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropped_stream_handles_do_not_close_the_connection() {
+        let (mut client, mut node) = connected_client().await;
+        for id in 0..MAX_CONCURRENT_STREAMS as u32 + 1 {
+            node_sends(&mut node, header(id, 30)).await;
+            drop(within("recv_stream()", client.recv_stream()).await.unwrap());
+            // One chunk short, so that the streams would pile up.
+            for index in 0..2 {
+                node_sends(&mut node, stream_chunk(id, index, 4)).await;
+            }
+        }
+        node_sends(&mut node, numbered(7)).await;
+        assert_numbered(within("recv()", client.recv()).await, 7);
+    }
+
+    /// With one stream too many open, one is cut off. Its remaining chunks must
+    /// not be taken for a response of their own.
+    #[tokio::test]
+    async fn a_stream_cut_off_by_the_limit_does_not_close_the_connection() {
+        let (mut client, mut node) = connected_client().await;
+        let count = MAX_CONCURRENT_STREAMS as u32 + 1;
+        let mut handles = Vec::new();
+        for id in 0..count {
+            node_sends(&mut node, header(id, 20)).await;
+            handles.push(within("recv_stream()", client.recv_stream()).await.unwrap());
+        }
+        for id in 0..count {
+            for index in 0..2 {
+                node_sends(&mut node, stream_chunk(id, index, 2)).await;
+            }
+        }
+        node_sends(&mut node, numbered(7)).await;
+        assert_numbered(within("recv()", client.recv()).await, 7);
+
+        let mut complete = 0;
+        for handle in handles {
+            match within("assemble()", handle.assemble()).await {
+                Ok(data) => {
+                    assert_eq!(data.len(), 20);
+                    complete += 1;
+                }
+                Err(e) => assert!(matches!(e, StreamError::Truncated { .. }), "got {e}"),
+            }
+        }
+        assert_eq!(complete, MAX_CONCURRENT_STREAMS);
+    }
+
+    /// At the stream limit, a stream nobody listens to is given up first.
+    #[tokio::test]
+    async fn the_stream_limit_spares_streams_in_use() {
+        let (mut client, mut node) = connected_client().await;
+        let count = MAX_CONCURRENT_STREAMS as u32 + 1;
+        let mut handles = Vec::new();
+        for id in 0..count {
+            node_sends(&mut node, header(id, 10)).await;
+            let handle = within("recv_stream()", client.recv_stream()).await.unwrap();
+            if id != 3 {
+                handles.push(handle);
+            }
+        }
+        for id in 0..count {
+            node_sends(&mut node, stream_chunk(id, 0, 1)).await;
+        }
+        for handle in handles {
+            within("assemble()", handle.assemble()).await.unwrap();
+        }
+    }
+
+    /// A stream that falls back to reassembly needs no sender, so it must not
+    /// cost another stream its own.
+    #[test]
+    fn a_stream_that_falls_back_to_reassembly_evicts_nothing() {
+        let (stream_tx, _stream_rx) = mpsc::channel(MAX_CONCURRENT_STREAMS);
+        let mut incoming = Incoming::new(stream_tx);
+        for id in 0..=MAX_CONCURRENT_STREAMS as u32 {
+            let header = bincode::serialize(&header(id, 20)).unwrap();
+            handle_response_payload(&header, &mut incoming).unwrap();
+        }
+        assert_eq!(incoming.stream_senders.len(), MAX_CONCURRENT_STREAMS);
+        assert!(incoming.abandoned.is_empty());
+    }
+
+    /// A stream that begins after the `WebApi` was dropped must not end the
+    /// task, which may still have requests to send.
+    #[test]
+    fn a_stream_for_a_dropped_client_is_discarded() {
+        let (stream_tx, stream_rx) = mpsc::channel(1);
+        drop(stream_rx);
+        let mut incoming = Incoming::new(stream_tx);
+        for response in [header(1, 20), stream_chunk(1, 0, 2), stream_chunk(1, 1, 2)] {
+            handle_response_payload(&bincode::serialize(&response).unwrap(), &mut incoming)
+                .unwrap();
+        }
+        assert!(incoming.abandoned.is_empty());
+        assert!(incoming.undelivered.is_empty());
+    }
+
+    #[test]
+    fn abandoned_streams_are_forgotten_after_their_last_chunk() {
+        let (stream_tx, mut stream_rx) = mpsc::channel(1);
+        let mut incoming = Incoming::new(stream_tx);
+        let mut handle = |r: HostResult| {
+            handle_response_payload(&bincode::serialize(&r).unwrap(), &mut incoming)
+        };
+        handle(header(5, 30)).unwrap();
+        drop(stream_rx.try_recv().unwrap());
+        for index in 0..3 {
+            handle(stream_chunk(5, index, 3)).unwrap();
+        }
+        assert!(incoming.abandoned.is_empty());
+        assert!(incoming.stream_senders.is_empty());
+        assert!(incoming.undelivered.is_empty());
+    }
+
+    /// An expired transfer is reported as one failed response, and the
+    /// connection stays open.
+    #[test]
+    fn an_expired_stream_is_one_failed_response() {
+        let (stream_tx, _stream_rx) = mpsc::channel(1);
+        let mut incoming = Incoming::new(stream_tx);
+        let receive = |incoming: &mut Incoming, r: HostResult| {
+            handle_response_payload(&bincode::serialize(&r).unwrap(), incoming).unwrap()
+        };
+        receive(&mut incoming, stream_chunk(1, 0, 4));
+        incoming.reassembly.age(Duration::from_secs(60));
+        receive(&mut incoming, stream_chunk(2, 0, 2)); // evicts stream 1
+        for index in 1..4 {
+            receive(&mut incoming, stream_chunk(1, index, 4));
+        }
+        let err = incoming.undelivered.pop().unwrap().unwrap_err();
+        assert!(format!("{err}").contains("expired"), "got {err}");
+        assert!(incoming.undelivered.is_empty());
+    }
+
+    /// A caller that sends and drops the client without reading the responses
+    /// still gets its requests out.
+    #[tokio::test]
+    async fn requests_sent_before_drop_go_out_despite_unread_responses() {
+        let (mut client, mut node) = connected_client().await;
+        for n in 0..4 {
+            node_sends(&mut node, numbered(n)).await;
+        }
+        let_client_read().await;
+        within("send()", client.send(request(0))).await.unwrap();
+        within("send()", client.send(request(1))).await.unwrap();
+        drop(client);
+        assert_request(node_receives(&mut node).await, 0);
+        assert_request(node_receives(&mut node).await, 1);
+        assert!(matches!(
+            node_receives(&mut node).await,
+            ClientRequest::Close
+        ));
+    }
+
+    #[tokio::test]
+    async fn sink_sends_many_items_without_explicit_flushes() {
+        let (mut client, mut node) = connected_client().await;
+        let mut requests = futures::stream::iter((0..5).map(|n| Ok(request(n))));
+        within("send_all()", client.send_all(&mut requests))
+            .await
+            .unwrap();
+        for n in 0..5 {
+            assert_request(node_receives(&mut node).await, n);
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingWaker(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A full request channel must neither spin the task (issue #141) nor leave
+    /// it asleep once there is room again.
+    #[tokio::test]
+    async fn a_full_sink_wakes_its_task_only_when_there_is_room() {
+        let (request_tx, mut request_rx) = mpsc::channel(1);
+        let (_response_tx, response_rx) = mpsc::channel(1);
+        let (_stream_tx, stream_rx) = mpsc::channel(1);
+        let mut client = WebApi::from_parts(request_tx, response_rx, stream_rx);
+
+        let count = std::sync::Arc::new(CountingWaker::default());
+        let wakes = || count.0.load(std::sync::atomic::Ordering::SeqCst);
+        let waker = std::task::Waker::from(count.clone());
+        let cx = &mut std::task::Context::from_waker(&waker);
+
+        client.start_send_unpin(request(0)).unwrap();
+        assert!(client.poll_flush_unpin(cx).is_ready());
+        client.start_send_unpin(request(1)).unwrap();
+        assert!(client.poll_flush_unpin(cx).is_pending());
+        assert!(client.poll_ready_unpin(cx).is_pending());
+        assert_eq!(wakes(), 0, "a full sink must not wake itself");
+
+        assert_request(request_rx.recv().await.unwrap(), 0);
+        assert_eq!(wakes(), 1, "room in the channel must wake the sink");
+        assert!(client.poll_ready_unpin(cx).is_ready());
+        assert_request(request_rx.recv().await.unwrap(), 1);
+
+        drop(request_rx);
+        client.start_send_unpin(request(2)).unwrap();
+        assert!(matches!(client.poll_flush_unpin(cx), Poll::Ready(Err(_))));
+    }
+
+    /// A cancelled `Sink` send can leave its item queued and hold the channel's
+    /// only slot. `send()` has to move that item on, not wait behind it.
+    #[tokio::test]
+    async fn send_works_after_a_cancelled_sink_send() {
+        let (request_tx, mut request_rx) = mpsc::channel(1);
+        let (_response_tx, response_rx) = mpsc::channel(1);
+        let (_stream_tx, stream_rx) = mpsc::channel(1);
+        let mut client = WebApi::from_parts(request_tx, response_rx, stream_rx);
+
+        client.send(request(0)).await.unwrap();
+        {
+            let mut cancelled = std::pin::pin!(SinkExt::send(&mut client, request(1)));
+            assert!(poll_once(cancelled.as_mut()).is_pending());
+        }
+        // Frees the slot, which goes to the cancelled send.
+        assert_request(request_rx.recv().await.unwrap(), 0);
+
+        let (sent, ()) = tokio::join!(within("send()", client.send(request(2))), async {
+            assert_request(within("request 1", request_rx.recv()).await.unwrap(), 1);
+            assert_request(within("request 2", request_rx.recv()).await.unwrap(), 2);
+        });
+        sent.unwrap();
+    }
+
+    /// The same for `disconnect()`.
+    #[tokio::test]
+    async fn disconnect_works_after_a_cancelled_sink_send() {
+        let (request_tx, mut request_rx) = mpsc::channel(1);
+        let (_response_tx, response_rx) = mpsc::channel(1);
+        let (_stream_tx, stream_rx) = mpsc::channel(1);
+        let mut client = WebApi::from_parts(request_tx, response_rx, stream_rx);
+
+        client.send(request(0)).await.unwrap();
+        {
+            let mut cancelled = std::pin::pin!(SinkExt::send(&mut client, request(1)));
+            assert!(poll_once(cancelled.as_mut()).is_pending());
+        }
+        assert_request(request_rx.recv().await.unwrap(), 0);
+
+        tokio::join!(within("disconnect()", client.disconnect("done")), async {
+            assert_request(within("request 1", request_rx.recv()).await.unwrap(), 1);
+            let last = within("the disconnect", request_rx.recv()).await.unwrap();
+            assert!(matches!(last, ClientRequest::Disconnect { .. }));
+        });
     }
 }
