@@ -700,6 +700,12 @@ interface PendingRequest<T> {
 /** Default timeout for awaiting a response (30 seconds). */
 const REQUEST_TIMEOUT_MS = 30_000;
 
+/** `WebSocket.CLOSING`; only `CLOSED` is higher. */
+const WS_CLOSING = 2;
+
+/** How many contract keys {@link FreenetWsApi} remembers having asked about. */
+const MAX_REQUESTED_KEYS = 1024;
+
 /** The base58 alphabet, as a single-character test. */
 const BASE58_CHAR = /[1-9A-HJ-NP-Za-km-z]/;
 
@@ -810,27 +816,38 @@ export class FreenetWsApi {
    * Whether the lone-put fall-back in {@link takeMatching} may still fire.
    *
    * Cleared for good once any put leaves the queue without a `PutResponse` of
-   * its own, because from then on an unmatched put answer might belong to that
-   * departed request rather than to the survivor. See
+   * its own (several puts settled by one response count: the others' answers may
+   * still come), because from then on an unmatched put answer might belong to
+   * that departed request rather than to the survivor. See
    * {@link disarmLoneFallback}.
    */
   private loneFallbackArmed = true;
+  /**
+   * Contract keys of the most recent requests on this connection, oldest first,
+   * settled or not. An error naming one of them is about that contract even if
+   * nothing is waiting on it any more. See {@link rejectForError}.
+   */
+  private readonly requestedKeys = new Set<string>();
 
   /**
    * @constructor
-   * @param url - The websocket URL to establish the connection.
+   * @param url - The websocket URL to establish the connection. Not modified,
+   *   so the same object can be used again to reconnect.
    * @param handler - The ResponseHandler implementation
    * @param authToken - Optional auth token (falls back to browser cookie)
    */
   constructor(url: URL, handler: ResponseHandler, authToken?: string) {
     this.responseHandler = handler;
     const token = authToken ?? getAuthTokenFromCookie();
+    // `set` on a copy: the node rejects a repeated query parameter (HTTP 400),
+    // so appending to the caller's URL made every reconnect with it fail.
+    const wsUrl = new URL(url.toString());
     if (token) {
-      url.searchParams.append("authToken", token);
+      wsUrl.searchParams.set("authToken", token);
     }
-    url.searchParams.append("encodingProtocol", ENCODING_PROTOC);
+    wsUrl.searchParams.set("encodingProtocol", ENCODING_PROTOC);
     const WS = resolveWebSocket();
-    this.ws = new WS(url.toString());
+    this.ws = new WS(wsUrl.toString());
     this.ws.binaryType = "arraybuffer";
     this.ws.onmessage = (ev) => this.handleResponse(ev);
     this.ws.addEventListener("open", () => {
@@ -840,12 +857,25 @@ export class FreenetWsApi {
           new AuthenticateT(authToken)
         ));
       }
-      handler.onOpen();
+      this.callHandler(() => handler.onOpen());
     });
     this.ws.addEventListener("close", (ev: CloseEvent) => {
       this.rejectAllPending(new Error(`Connection closed: ${ev.reason || ev.code}`));
-      handler.onClose?.(ev.code, ev.reason);
+      this.callHandler(() => handler.onClose?.(ev.code, ev.reason));
     });
+  }
+
+  /**
+   * Runs a `ResponseHandler` callback, logging anything it throws. A bug in the
+   * application's callback must not stop the response from settling the promise
+   * that waits for it.
+   */
+  private callHandler(callback: () => void): void {
+    try {
+      callback();
+    } catch (err) {
+      console.error("ResponseHandler callback threw:", err);
+    }
   }
 
   /**
@@ -868,7 +898,7 @@ export class FreenetWsApi {
             const put_response = PutResponse.fromPutResponseT(
               host_resp.contractResponse as PutResponseT
             );
-            this.responseHandler.onContractPut(put_response);
+            this.callHandler(() => this.responseHandler.onContractPut(put_response));
             // `allowLoneFallback`: the host's key is authoritative and may
             // differ from the container key the client supplied, so a single
             // in-flight put still claims the response. With two or more in
@@ -897,7 +927,7 @@ export class FreenetWsApi {
             const get_response = GetResponse.fromGetResponseT(
               host_resp.contractResponse as GetResponseT
             );
-            this.responseHandler.onContractGet(get_response);
+            this.callHandler(() => this.responseHandler.onContractGet(get_response));
             this.resolveMatching(
               this.pendingGets,
               get_response.key.encode(),
@@ -908,7 +938,9 @@ export class FreenetWsApi {
             const update_response = UpdateResponse.fromUpdateResponseT(
               host_resp.contractResponse as UpdateResponseT
             );
-            this.responseHandler.onContractUpdate(update_response);
+            this.callHandler(() =>
+              this.responseHandler.onContractUpdate(update_response)
+            );
             this.resolveMatching(
               this.pendingUpdates,
               update_response.key.encode(),
@@ -920,14 +952,18 @@ export class FreenetWsApi {
               UpdateNotification.fromUpdateNotificationT(
                 host_resp.contractResponse as UpdateNotificationT
               );
-            this.responseHandler.onContractUpdateNotification(
-              update_notification
+            this.callHandler(() =>
+              this.responseHandler.onContractUpdateNotification(
+                update_notification
+              )
             );
             break;
           case ContractResponseType.NotFound:
             const not_found = host_resp.contractResponse as NotFoundT;
             const not_found_id = new Uint8Array(not_found.instanceId?.data ?? []);
-            this.responseHandler.onContractNotFound(not_found_id);
+            this.callHandler(() =>
+              this.responseHandler.onContractNotFound(not_found_id)
+            );
             // `NotFound` carries only the instance id (host_response.fbs), which
             // is exactly what requests are correlated on.
             //
@@ -950,7 +986,9 @@ export class FreenetWsApi {
               ? new Uint8Array(sub_resp.key.code)
               : undefined;
             const sub_key = new ContractKey(sub_instance, sub_code);
-            this.responseHandler.onSubscribeResponse?.(sub_key, sub_resp.subscribed);
+            this.callHandler(() =>
+              this.responseHandler.onSubscribeResponse?.(sub_key, sub_resp.subscribed)
+            );
             if (sub_resp.subscribed) {
               this.resolveMatching(
                 this.pendingSubscribes,
@@ -970,9 +1008,11 @@ export class FreenetWsApi {
           case ContractResponseType.UnsubscribeResponse:
             const unsub_resp = host_resp.contractResponse as UnsubscribeResponseT;
             const unsub_id = new Uint8Array(unsub_resp.instanceId?.data ?? []);
-            this.responseHandler.onUnsubscribeResponse?.(
-              unsub_id,
-              unsub_resp.wasSubscribed
+            this.callHandler(() =>
+              this.responseHandler.onUnsubscribeResponse?.(
+                unsub_id,
+                unsub_resp.wasSubscribed
+              )
             );
             this.resolveMatching(
               this.pendingUnsubscribes,
@@ -986,13 +1026,15 @@ export class FreenetWsApi {
             const err: HostError = {
               cause,
             };
-            this.responseHandler.onErr(err);
+            this.callHandler(() => this.responseHandler.onErr(err));
             break;
         }
         break;
       case HostResponseType.DelegateResponse:
         let delegate_response = response.response as DelegateResponseT;
-        this.responseHandler.onDelegateResponse(delegate_response);
+        this.callHandler(() =>
+          this.responseHandler.onDelegateResponse(delegate_response)
+        );
         break;
       case HostResponseType.Ok:
         break;
@@ -1005,7 +1047,7 @@ export class FreenetWsApi {
             ? new TextDecoder().decode(error_msg)
             : "unknown error";
         const host_error: HostError = { cause: error_cause };
-        this.responseHandler.onErr(host_error);
+        this.callHandler(() => this.responseHandler.onErr(host_error));
         this.rejectForError(error_cause);
         break;
       case HostResponseType.StreamChunk: {
@@ -1026,7 +1068,7 @@ export class FreenetWsApi {
           const streamErr: HostError = {
             cause: `Stream reassembly error: ${err}`,
           };
-          this.responseHandler.onErr(streamErr);
+          this.callHandler(() => this.responseHandler.onErr(streamErr));
           if (streamChunk.streamId !== undefined) {
             this.reassembly.removeStream(streamChunk.streamId);
           }
@@ -1039,7 +1081,7 @@ export class FreenetWsApi {
         const err: HostError = {
           cause,
         };
-        this.responseHandler.onErr(err);
+        this.callHandler(() => this.responseHandler.onErr(err));
         break;
     }
   }
@@ -1047,8 +1089,15 @@ export class FreenetWsApi {
   /**
    * Serializes a ClientRequest and sends it over the WebSocket.
    * Automatically chunks payloads exceeding CHUNK_THRESHOLD.
+   *
+   * Throws on a closing or closed socket, where `WebSocket.send` drops the data
+   * silently and the caller would wait out REQUEST_TIMEOUT_MS. (While still
+   * connecting, `send` itself throws.)
    */
   private sendRequest(request: ClientRequestT): void {
+    if (this.ws.readyState >= WS_CLOSING) {
+      throw new Error("Connection closed: request not sent");
+    }
     const fbb = new flatbuffers.Builder(1024);
     ClientRequest.finishClientRequestBuffer(fbb, request.pack(fbb));
     const bytes = fbb.asUint8Array();
@@ -1089,6 +1138,7 @@ export class FreenetWsApi {
     queue: PendingRequest<T>[],
     key: string | null
   ): Promise<T> {
+    if (key !== null) this.rememberKey(key);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         const idx = queue.findIndex((p) => p.timer === timer);
@@ -1098,6 +1148,16 @@ export class FreenetWsApi {
       }, REQUEST_TIMEOUT_MS);
       queue.push({ resolve, reject, timer, key });
     });
+  }
+
+  /** Adds `key` to {@link requestedKeys} as the newest, dropping the oldest. */
+  private rememberKey(key: string): void {
+    this.requestedKeys.delete(key);
+    this.requestedKeys.add(key);
+    if (this.requestedKeys.size > MAX_REQUESTED_KEYS) {
+      const [oldest] = this.requestedKeys;
+      this.requestedKeys.delete(oldest);
+    }
   }
 
   /** Every queue of awaited responses, for connection-wide failures. */
@@ -1204,6 +1264,10 @@ export class FreenetWsApi {
 
   /**
    * Resolves every pending request this response settles.
+   *
+   * When one response settles several puts, the host may still answer the others.
+   * Those answers match nothing by key, so the lone-put fall-back is disarmed
+   * before one of them can reach an unrelated put.
    */
   private resolveMatching<T>(
     queue: PendingRequest<T>[],
@@ -1211,9 +1275,9 @@ export class FreenetWsApi {
     value: T,
     allowLoneFallback = false
   ): void {
-    for (const pending of this.takeMatching(queue, key, allowLoneFallback)) {
-      pending.resolve(value);
-    }
+    const taken = this.takeMatching(queue, key, allowLoneFallback);
+    if (taken.length > 1) this.disarmLoneFallback(queue);
+    for (const pending of taken) pending.resolve(value);
   }
 
   /**
@@ -1247,10 +1311,16 @@ export class FreenetWsApi {
    * message wording degrades to the fall-back below instead of mis-attributing
    * the failure.
    *
-   * When no pending key appears in the message the error cannot be attributed —
-   * it may be connection-wide — so every pending request is failed, as before.
-   * That keeps a genuinely fatal error from leaving callers hanging for the
-   * full timeout.
+   * When the message names no pending key but does name one requested earlier on
+   * this connection ({@link requestedKeys}), the error belongs to a request that
+   * already settled or timed out: the node gives up on an operation later than
+   * this client does, and two same-key requests can each get an error. Nothing
+   * is waiting on it, so no promise is failed; `onErr` has already reported it.
+   *
+   * When no key we know appears in the message the error cannot be attributed —
+   * it may be connection-wide, or name the key the host computed for a put — so
+   * every pending request is failed. That keeps a genuinely fatal error from
+   * leaving callers hanging for the full timeout.
    *
    * Residual imprecision, deliberately accepted: every in-flight request naming
    * that contract fails, across operations (a get and an update on the same
@@ -1285,6 +1355,9 @@ export class FreenetWsApi {
       this.rejectMatching(queue, key, error);
     }
     if (matched) return;
+    for (const key of this.requestedKeys) {
+      if (mentionsKey(cause, key)) return;
+    }
     const oldestUnsubscribe = OLD_NODE_REFUSAL.test(cause)
       ? this.pendingUnsubscribes.shift()
       : undefined;
@@ -1407,10 +1480,12 @@ export class FreenetWsApi {
   }
 
   /**
-   * Sends a disconnect notification to the host through websocket.
+   * Sends a disconnect notification to the host through websocket. Does nothing
+   * if the connection is already closing or closed.
    * @param disconnect - The `DisconnectRequest` object
    */
   async disconnect(disconnect: DisconnectRequest): Promise<void> {
+    if (this.ws.readyState >= WS_CLOSING) return;
     this.sendRequest(new ClientRequestT(ClientRequestType.Disconnect, disconnect));
   }
 }
