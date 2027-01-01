@@ -27,7 +27,7 @@ getrandom = { version = "0.3", default-features = false, optional = true }
 # release that re-runs the known-answer tests.
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["zeroize"] }
 # `hazmat` makes `encapsulate_deterministic` a documented API.
-ml-kem = { version = "=0.3.4", default-features = false, features = ["hazmat", "zeroize"] }
+ml-kem = { version = "=0.3.8", default-features = false, features = ["hazmat", "zeroize"] }
 serde = { version = "1.0.185", default-features = false, features = ["alloc"], optional = true }
 sha3 = { version = "0.12", default-features = false }
 slh-dsa = { version = "=0.2.0", default-features = false, features = ["zeroize"], optional = true }
