@@ -156,6 +156,8 @@ describe("ReassemblyBuffer", () => {
         }
         now += TTL;
       }
+      const { expired } = buf as unknown as { expired: Map<number, boolean> };
+      expect(expired.size).toBe(64);
     });
   });
 });

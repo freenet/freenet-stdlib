@@ -18,6 +18,8 @@
   - `send()` no longer hangs while responses are unread. Up to 64 unread
     responses (or 64 MiB) are held for the caller; beyond that the client stops
     reading the socket, as before.
+  - `recv()` and the `Stream` side return a streamed response only after the
+    responses that the node sent before it. Before, it could overtake one.
   - `recv()`, `recv_stream()` and `send()` no longer hang when the connection
     closes in the middle of a streamed response.
   - Dropping a `WsStreamHandle` before its stream ends no longer closes the

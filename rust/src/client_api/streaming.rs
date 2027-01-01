@@ -369,6 +369,9 @@ mod app_stream {
         content: StreamContent,
         total_bytes: u64,
         chunk_rx: mpsc::UnboundedReceiver<Bytes>,
+        /// How many non-streamed responses the connection delivered before this
+        /// stream began. `WebApi` uses it to keep the two in order.
+        pub(in crate::client_api) responses_before: u64,
     }
 
     impl WsStreamHandle {
@@ -452,6 +455,11 @@ mod app_stream {
                 .send(data)
                 .map_err(|_| StreamError::ChannelClosed)
         }
+
+        /// Whether the receiving side is gone.
+        pub(in crate::client_api) fn is_closed(&self) -> bool {
+            self.chunk_tx.is_closed()
+        }
     }
 
     /// Create a paired (handle, sender) for a new stream.
@@ -465,6 +473,7 @@ mod app_stream {
                 content,
                 total_bytes,
                 chunk_rx: rx,
+                responses_before: 0,
             },
             WsStreamSender { chunk_tx: tx },
         )
