@@ -306,8 +306,8 @@ impl WebApi {
         // queued handle to buffer its whole payload in the unbounded chunk
         // channel while never being delivered. Both `None` branches below mean
         // neither polling order can LOSE a value, so ordering is not worth
-        // paying that price for. Responses that the node sent before a stream
-        // are always returned before it (`held_stream`): many of them can be
+        // paying that price for. Non-streamed responses that the node sent before
+        // a stream are always returned before it (`held_stream`): many can be
         // unread, and a client that keeps the latest state must not end up with
         // an old one. Polling order does still decide whether a stream or a
         // response sent after it comes first, which `recv()` has never promised.
@@ -380,7 +380,8 @@ impl WebApi {
     /// [`WsStreamHandle::assemble()`] to wait for the complete payload.
     ///
     /// Only returns when the server sends a `StreamHeader`; non-streamed
-    /// responses are delivered through [`recv()`](Self::recv).
+    /// responses are delivered through [`recv()`](Self::recv). It does not wait
+    /// for those, so a stream can be returned before older unread responses.
     ///
     /// # Important
     ///
@@ -1680,6 +1681,20 @@ mod test {
         for handle in handles {
             within("assemble()", handle.assemble()).await.unwrap();
         }
+    }
+
+    /// A stream that falls back to reassembly needs no sender, so it must not
+    /// cost another stream its own.
+    #[test]
+    fn a_stream_that_falls_back_to_reassembly_evicts_nothing() {
+        let (stream_tx, _stream_rx) = mpsc::channel(MAX_CONCURRENT_STREAMS);
+        let mut incoming = Incoming::new(stream_tx);
+        for id in 0..=MAX_CONCURRENT_STREAMS as u32 {
+            let header = bincode::serialize(&header(id, 20)).unwrap();
+            handle_response_payload(&header, &mut incoming).unwrap();
+        }
+        assert_eq!(incoming.stream_senders.len(), MAX_CONCURRENT_STREAMS);
+        assert!(incoming.abandoned.is_empty());
     }
 
     /// A stream that begins after the `WebApi` was dropped must not end the
